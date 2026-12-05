@@ -30,5 +30,5 @@ There is **no API key** here — the provider key lives only in [`../server/.env
 
 - `bootstrapAi({ remote: { ... } })` in [`src/main.tsx`](src/main.tsx) — enables remote mode before the elements register.
 - `<ai-agent ref={aiRef} provider model />` — **no `base-url` / `api-key`**; the server owns provider credentials.
-- `useWcBindable` and `aiRef.current.send()` are **identical to the local-mode example** — the hook does not care whether the Core is local or proxied over WebSocket.
+- `useWcBindable` and `ai.send()` are **identical to the local-mode example** — the hook does not care whether the Core is local or proxied over WebSocket.
 - `content` / `messages` / `usage` / `loading` / `streaming` are synced from the server-side Core; connection/transport failures surface through the same `error` property.

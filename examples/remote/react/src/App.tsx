@@ -27,7 +27,9 @@ function errorText(err: unknown): string {
 export default function App() {
   // Identical to the local-mode example — useWcBindable does not care
   // whether the Core behind <ai-agent> is local or proxied over WebSocket.
-  const [aiRef, values] = useWcBindable<AiAgent, AiAgentValues>();
+  // The third value is the element itself (null until React attaches it);
+  // commands go through it, because the callback ref has no `.current`.
+  const [aiRef, values, ai] = useWcBindable<AiAgent, AiAgentValues>();
   const [input, setInput] = useState("");
 
   const { content, messages, usage, loading, streaming, error } = values;
@@ -35,7 +37,7 @@ export default function App() {
 
   function send() {
     const text = input.trim();
-    const el = aiRef.current;
+    const el = ai;
     if (!text || loading || !el) return;
     setInput("");
     el.prompt = text;
