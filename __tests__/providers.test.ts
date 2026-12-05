@@ -3,6 +3,7 @@ import { OpenAiProvider } from "../src/providers/OpenAiProvider";
 import { AnthropicProvider } from "../src/providers/AnthropicProvider";
 import { AzureOpenAiProvider } from "../src/providers/AzureOpenAiProvider";
 import { GoogleProvider } from "../src/providers/GoogleProvider";
+import { isJsonValue } from "@wc-bindable/remote";
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -1725,6 +1726,24 @@ describe("Provider — multimodal", () => {
         }],
         { model: "gemini-2.5-flash", stream: false },
       )).toThrow(/requires a data: URL/);
+    });
+
+    it("エラーメッセージのURLはコードポイント単位で切り、サロゲートペアを分断しない（@wc-bindable/remote 0.13のJsonValue）", () => {
+      // "https://example.com/" is 20 UTF-16 units; the emoji's high surrogate
+      // sits at index 49, so a cut at 50 UTF-16 units would split the pair.
+      const url = `https://example.com/${"a".repeat(29)}😀/tail.png`;
+      let message = "";
+      try {
+        provider.buildRequest(
+          [{ role: "user", content: [{ type: "image", url }] }],
+          { model: "gemini-2.5-flash", stream: false },
+        );
+      } catch (e) {
+        message = (e as Error).message;
+      }
+      expect(message).toContain(`Received "https://example.com/${"a".repeat(29)}😀..."`);
+      // The message becomes AiCore.error, which must stay sendable over the wire.
+      expect(isJsonValue(message)).toBe(true);
     });
   });
 });
