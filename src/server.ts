@@ -7,9 +7,10 @@
  * headless pieces a server needs to run the Core behind `RemoteShellProxy`:
  *   - `AiCore` and the providers
  *   - the process-wide tool registry (`registerTool`, …)
- *   - `withoutThrowInternals`, which keeps the server's stack traces out of
- *     the `throw` replies `RemoteShellProxy` sends (server-only on purpose,
- *     not in the default barrel)
+ *   - `withoutThrowInternals`, which keeps the server's stack traces and
+ *     `cause` chains out of the `throw` replies `RemoteShellProxy` sends,
+ *     whatever its `includeStack` / `includeCause` options say (server-only
+ *     on purpose, not in the default barrel)
  *   - types
  *
  * The Shell, `bootstrapAi` and the element config stay in the default barrel.

@@ -31,23 +31,29 @@ const revivedErrors = new WeakMap<object, Error>();
 /**
  * `error.code` values (SPEC-extensions.md § Error envelope) under which a
  * rejected remote `send` invocation is a transport failure: the connection,
- * not the call, failed. All four are codes the registry reserves for errors
+ * not the call, failed. All five are codes the registry reserves for errors
  * the client proxy builds itself; when one arrives in a server `throw`, the
  * proxy replaces it with `WC_BINDABLE_REMOTE_THROW`, so a server-side error
  * can never pass for a transport failure. See `Ai._isTransportError`.
  */
 const TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set([
-  // The transport closed, or the proxy is in its terminal state (e.g. after a
-  // declaration protocol mismatch, for every call after the one it rejected).
+  // The transport closed or its send() threw (the transport's own error is
+  // the `cause`), or the proxy is in its terminal state (e.g. after a
+  // declaration protocol mismatch or a sync timeout, for every later call).
   "WC_BINDABLE_TERMINAL_FAILURE",
   // The proxy was disposed: the element was removed.
   "WC_BINDABLE_DISPOSED",
-  // The server did not reply within AckOptions.timeoutMs. Not seen today:
-  // send() passes timeoutMs: 0, and 0.10 does not code its timeouts yet.
+  // The server did not reply within AckOptions.timeoutMs. send() passes
+  // timeoutMs: 0, so only the `provider` / `messages` acks can time out.
   "WC_BINDABLE_TIMEOUT",
   // The server has not answered the initial sync and the queue of calls
   // waiting for it is full.
   "WC_BINDABLE_PRE_SYNC_QUEUE_FULL",
+  // The server did not answer the initial `sync` request within the proxy's
+  // syncTimeoutMs (30 s): every call made since connecting rejects with it,
+  // and the proxy enters its terminal state (later calls: TERMINAL_FAILURE).
+  // Since @wc-bindable/remote 0.13; it was PROTOCOL_ERROR in 0.11 / 0.12.
+  "WC_BINDABLE_SYNC_TIMEOUT",
 ]);
 
 /**
@@ -240,38 +246,30 @@ export class Ai extends HTMLElement {
     // `getterFailures` "keeping the last known value" notice, etc.) through
     // this package's dev-gated channel.
     //
-    // `preSyncBehavior` defaults to "queue" (config.remote.preSyncBehavior),
-    // overriding the @wc-bindable/remote default, which is still "eager"
-    // through 0.10 and documented upstream as non-conformant.
-    // SPEC-extensions.md § Pre-sync call state machine says setWithAck /
-    // invoke issued before the first `sync` response MUST be queued and
-    // replayed in call order only after that response has been processed.
-    // `<ai-agent>` issues exactly such calls whenever it is used right after
-    // connecting — the `provider` attribute ack, `el.messages = [...]`,
-    // `send()`, `abort()` — and with "eager" they reach the server before the
-    // client has validated the server at all:
-    //   - the element is removed before the sync arrives: the server still
-    //     receives the `send` (an LLM request is issued, then aborted),
-    //     although the client settled send() as disposed;
-    //   - the sync carries another declaration `protocol`: the client rejects
-    //     with WC_BINDABLE_PROTOCOL_ERROR, yet the server has already applied
-    //     `messages` and run the inference;
-    //   - the server does not advertise `setAck`: the `provider` change is
-    //     applied server-side while the client rejects it (without an
-    //     error.code) and send() refuses.
-    // With "queue" nothing but the `sync` request leaves the client until the
-    // server is known to be compatible. Against a compatible server the
-    // outcome is unchanged (RemoteShellProxy answers in frame order either
-    // way). Side effects of the queue: it is bounded by maxPreSyncQueue (1024
-    // calls → WC_BINDABLE_PRE_SYNC_QUEUE_FULL, far beyond what an element
-    // issues); a queued setWithAck (`provider` / `messages`) still times out
-    // after its default 30 s if no sync arrives, and gets a fresh 30 s for
-    // the reply once replayed; a queued send() (timeoutMs: 0) waits for the
-    // sync just as it would wait for the reply — dispose (element removal) or
-    // a transport close settles it as a transport error.
+    // Calls made before the first `sync` response are queued by the proxy
+    // and replayed in call order once that response has been processed
+    // (SPEC-extensions.md § Pre-sync call state machine, a MUST). Since
+    // @wc-bindable/remote 0.13 that is its only behavior: the `"eager"` mode
+    // and the `preSyncBehavior` option are gone, so
+    // config.remote.preSyncBehavior is no longer passed (it is deprecated and
+    // ignored; see config.ts). `<ai-agent>` issues such calls whenever it is
+    // used right after connecting — the `provider` attribute ack,
+    // `el.messages = [...]`, `send()`, `abort()` — and the queue keeps them
+    // off the wire until the server is known to be compatible: an element
+    // removed before the sync, a server with another declaration `protocol`
+    // or without the wire baseline (WC_BINDABLE_PROTOCOL_ERROR) never
+    // receives them. Against a compatible server the outcome is the same
+    // (RemoteShellProxy answers in frame order). What the queue means here:
+    // it is bounded by maxPreSyncQueue (1024 calls →
+    // WC_BINDABLE_PRE_SYNC_QUEUE_FULL, far beyond what an element issues);
+    // the sync itself has a 30 s deadline (syncTimeoutMs), after which every
+    // call made since connecting — a queued send() (timeoutMs: 0) included —
+    // rejects with WC_BINDABLE_SYNC_TIMEOUT and the proxy enters its terminal
+    // state; a queued setWithAck's own 30 s timeout counts from the call, not
+    // from the replay; dispose (element removal) or a transport close settles
+    // queued calls as transport errors.
     this._proxy = createRemoteCoreProxy(AiCore.wcBindable, transport, {
       logger: remoteLogger,
-      preSyncBehavior: config.remote.preSyncBehavior,
     });
 
     // Bridge proxy events to this HTMLElement so framework adapters work
@@ -696,13 +694,13 @@ export class Ai extends HTMLElement {
     if (providerError) {
       if (Ai._isTransportError(providerError)) {
         // The change was not refused: the connection failed before the ack
-        // came back (closed, timed out, pre-sync queue full; classified by
-        // error.code like an invoke failure, see _isTransportError). Still
-        // refuse to send — the server may be on its previous provider — but
-        // settle the way a send() whose invoke fails like this does: resolve
-        // to null with the failure in `error` and busy state reset. The ack
-        // has already put it in `error`; dispatch it again only if something
-        // has replaced it since.
+        // came back (closed, timed out, no answer to the initial sync,
+        // pre-sync queue full; classified by error.code like an invoke
+        // failure, see _isTransportError). Still refuse to send — the server
+        // may be on its previous provider — but settle the way a send() whose
+        // invoke fails like this does: resolve to null with the failure in
+        // `error` and busy state reset. The ack has already put it in
+        // `error`; dispatch it again only if something has replaced it since.
         if (!(this._hasLocalError && this._errorState === providerError)) {
           this._setErrorState(providerError);
         }
@@ -710,7 +708,8 @@ export class Ai extends HTMLElement {
         return null;
       }
       // A refusal (unknown provider, server error, WC_BINDABLE_INVALID_JSON_VALUE,
-      // WC_BINDABLE_SET_ACK_UNSUPPORTED, ...): something for the caller to fix.
+      // WC_BINDABLE_PROTOCOL_ERROR for a server whose sync response the
+      // proxy refused, ...): something for the caller to fix.
       throw providerError;
     }
     if (proxy) {
@@ -983,41 +982,34 @@ export class Ai extends HTMLElement {
    * Whether a rejected remote `send` invocation is a transport failure, which
    * send() reports through `error` (resolving to null) instead of rejecting.
    *
-   * An error with a `code` is classified by the code alone:
+   * Classified by the error's `code` alone:
    * - transport: the codes in TRANSPORT_ERROR_CODES (TERMINAL_FAILURE,
-   *   DISPOSED, TIMEOUT, PRE_SYNC_QUEUE_FULL). Nothing about the call is
-   *   wrong; it could not be completed over this connection.
+   *   DISPOSED, TIMEOUT, PRE_SYNC_QUEUE_FULL, SYNC_TIMEOUT). Nothing about
+   *   the call is wrong; it could not be completed over this connection.
    * - everything else is re-thrown, matching local mode, where the caller
    *   gets a rejection for something to fix: INVALID_JSON_VALUE (an argument
    *   is not JSON data — rejected before sending, or by the server on
-   *   receipt), PROTOCOL_ERROR (client and server speak different protocol
-   *   versions, or a wire bug: permanent, and also a code a server may send
-   *   in a `throw`, so it cannot vouch for a transport failure),
-   *   INVALID_ACK_OPTIONS (invalid call options), SET_ACK_UNSUPPORTED (never
-   *   the result of an invoke; a `provider` ack failing with it makes send()
-   *   refuse before this point), REMOTE_THROW and any code the server's Core
-   *   throws with. ABORTED is handled by send() before this check.
+   *   receipt), PROTOCOL_ERROR (the proxy refused the server's sync response
+   *   — another declaration protocol, no wire baseline — or a wire bug:
+   *   permanent, and also a code a server may send in a `throw`, so it
+   *   cannot vouch for a transport failure), INVALID_ACK_OPTIONS (invalid
+   *   call options), WCB_REMOTE_PENDING_LIMIT (more acknowledged calls in
+   *   flight than the proxy admits), REMOTE_THROW and any code the server's
+   *   Core throws with. ABORTED is handled by send() before this check.
+   *   SET_ACK_UNSUPPORTED is no longer built by the proxy (since 0.12 a
+   *   server without `setAck` is refused at the sync, as PROTOCOL_ERROR).
    *
-   * Server-side errors without a code (AiCore.send()'s validation) must not
-   * match — not even when their message mentions "closed" or "disposed".
-   * The only code-less errors classified as transport are the two that
-   * @wc-bindable/remote 0.10 still builds without the registry code:
-   * - A throw from the transport's send() is passed through as-is — to the
-   *   call that hit it and, as the connection error, to every later call —
-   *   rather than as TERMINAL_FAILURE. With the WebSocket transport that is a
-   *   DOMException from WebSocket.send (a server error arrives as a plain
-   *   Error, never a DOMException) or WebSocketClientTransport's own Error,
-   *   which only its message prefix identifies.
-   * - An AckOptions timeout is a plain Error named "TimeoutError" rather than
-   *   one coded TIMEOUT (send() itself passes timeoutMs: 0).
-   * (A code-less server error named "TimeoutError", or whose message carries
-   * that prefix, still matches, as it always has.)
+   * An error without a code is never a transport failure. Since
+   * @wc-bindable/remote 0.11 every failure the client proxy builds carries
+   * one — a throw from the transport's send() arrives as TERMINAL_FAILURE
+   * with the transport's error as `cause`, a timeout as TIMEOUT — so a
+   * code-less rejection can only be a server error (AiCore.send()'s
+   * validation, ...), whatever its name or message says ("closed",
+   * "TimeoutError", a "WebSocketClientTransport:" prefix). Do not add name
+   * or message matches back.
    */
   private static _isTransportError(e: unknown): boolean {
     const code = Ai._errorCode(e);
-    if (code !== undefined) return TRANSPORT_ERROR_CODES.has(code);
-    if (typeof DOMException !== "undefined" && e instanceof DOMException) return true;
-    if (!(e instanceof Error)) return false;
-    return e.name === "TimeoutError" || e.message.startsWith("WebSocketClientTransport:");
+    return code !== undefined && TRANSPORT_ERROR_CODES.has(code);
   }
 }

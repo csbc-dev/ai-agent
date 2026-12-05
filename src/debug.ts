@@ -218,6 +218,29 @@ export function warnAiClassUnregistered(tagName: string): void {
   );
 }
 
+// Dev-mode, once-per-process signal that `setConfig({ remote: { preSyncBehavior:
+// "eager" } })` no longer does anything. Up to @wc-bindable/remote 0.12 it made
+// <ai-agent> write calls to the socket before the server's first `sync`
+// response; 0.13 removed the option, so those calls are now queued like
+// everything else. The setting is still accepted (removing it from the types
+// would break configs that compile today), but someone who chose "eager" — for
+// example for a server that never answers `sync`, which now ends the
+// connection after 30 s with WC_BINDABLE_SYNC_TIMEOUT — needs to hear that it
+// has stopped working.
+let _warnedPreSyncBehaviorEager = false;
+export function warnPreSyncBehaviorEagerIgnored(): void {
+  if (!isDevelopment()) return;
+  if (_warnedPreSyncBehaviorEager) return;
+  if (typeof console === "undefined" || typeof console.warn !== "function") return;
+  _warnedPreSyncBehaviorEager = true;
+
+  console.warn(
+    "[@csbc-dev/ai-agent] remote.preSyncBehavior \"eager\" is deprecated and ignored: @wc-bindable/remote 0.13 removed the eager mode. " +
+    "Calls made before the server's first sync response are always queued and sent in call order once it has been processed. " +
+    "Remove preSyncBehavior from your config."
+  );
+}
+
 // Dev-mode signal for HMR / module-reload scenarios where a bundler re-executes
 // the registering module and hands the registry a *different* handler reference
 // for the same tool name. In production this is a bootstrap-ordering bug worth

@@ -7,7 +7,8 @@
 //
 // `AiCore` itself runs unchanged on the server; the glue is RemoteShellProxy +
 // WebSocketServerTransport from `@wc-bindable/remote`, plus
-// `withoutThrowInternals` so that no server stack trace reaches the browser.
+// `withoutThrowInternals` so that no server stack trace reaches the browser
+// even though the shell includes it for the server log.
 // Server code imports from `@csbc-dev/ai-agent/server`: the default entry
 // also defines the custom elements, which extend `HTMLElement` and cannot
 // load in Node.
@@ -79,14 +80,15 @@ wss.on("connection", (ws) => {
   const core = new ServerAiCore();
   core.provider = provider;
 
-  // `@wc-bindable/remote` 0.10's RemoteShellProxy puts the server's `stack`
-  // and `cause` chain on every `throw` reply — a send() the server-side
-  // AiCore refuses (missing model, empty prompt, …) or a refused `provider` /
-  // `messages` assignment — and has no option to leave them out
-  // (wc-bindable-protocol#38). `withoutThrowInternals` removes both before
-  // the reply goes out; `name`, `message` and `code` still reach the browser.
-  // `onThrow` gets the reply's error before that, so the stack stays in the
-  // server log. Drop the wrapper once upstream fixes #38.
+  // A call the server refuses — a send() the server-side AiCore rejects
+  // (missing model, empty prompt, …) or a refused `provider` / `messages`
+  // assignment — is answered with a `throw` reply. RemoteShellProxy leaves the
+  // thrown error's `stack` and `cause` chain out of it by default
+  // (@wc-bindable/remote >= 0.11). This server asks for both
+  // (`includeStack` / `includeCause` below) so that `onThrow` can log them,
+  // and `withoutThrowInternals`, the last hop before the wire, removes them
+  // again: only `name`, `message` and `code` reach the browser. Never pass
+  // those two options without the wrapper on a connection to a browser.
   const transport = withoutThrowInternals(new WebSocketServerTransport(ws), {
     onThrow: (error) => console.error("[ai-agent:server] call failed:", error),
   });
@@ -105,6 +107,9 @@ wss.on("connection", (ws) => {
       warn: (msg, ...rest) => console.warn(`[ai-agent:server] ${msg}`, ...rest),
       error: (msg, ...rest) => console.error(`[ai-agent:server] ${msg}`, ...rest),
     },
+    // For onThrow's log only: withoutThrowInternals strips both (see above).
+    includeStack: true,
+    includeCause: true,
   });
 
   // Log failures with the original exception — its class, stack, `cause`

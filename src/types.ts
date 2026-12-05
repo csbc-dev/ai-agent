@@ -9,17 +9,17 @@ export interface IWritableTagNames {
 }
 
 /**
- * How `<ai-agent>`'s `RemoteCoreProxy` treats `setWithAck` / `invoke` calls
- * issued before the server's first `sync` response (an early `provider` ack,
- * `el.messages = [...]`, `send()`, `abort()` right after connecting).
+ * The values `remote.preSyncBehavior` accepts.
  *
- * - `"queue"` (default): held until the sync response has been processed,
- *   then sent in call order — SPEC-extensions.md § Pre-sync call state
- *   machine (MUST).
- * - `"eager"`: written to the socket immediately (the `@wc-bindable/remote`
- *   library default through 0.10, documented upstream as non-conformant).
- *   Legacy escape hatch only; see README § Calls made before the initial
- *   sync for what it gives up.
+ * @deprecated The setting no longer has any effect. `@wc-bindable/remote`
+ * 0.13 removed its `preSyncBehavior` option and the `"eager"` mode: calls
+ * `<ai-agent>` makes before the server's first `sync` response (an early
+ * `provider` ack, `el.messages = [...]`, `send()`, `abort()` right after
+ * connecting) are always held until that response has been processed, then
+ * sent in call order (SPEC-extensions.md § Pre-sync call state machine), which
+ * is what `"queue"`, the default, did. `"eager"` is still accepted, with a
+ * dev-mode warning, and behaves like `"queue"`. See README § Calls made
+ * before the initial sync.
  */
 export type AiPreSyncBehavior = "queue" | "eager";
 
@@ -27,6 +27,12 @@ export interface IRemoteConfig {
   readonly enableRemote: boolean;
   readonly remoteSettingType: "env" | "config";
   readonly remoteCoreUrl: string;
+  /**
+   * The value last passed to `setConfig` (`"queue"` by default).
+   *
+   * @deprecated Ignored; calls before the initial sync are always queued.
+   * See {@link AiPreSyncBehavior}.
+   */
   readonly preSyncBehavior: AiPreSyncBehavior;
 }
 
@@ -34,6 +40,11 @@ export interface IWritableRemoteConfig {
   enableRemote?: boolean;
   remoteSettingType?: "env" | "config";
   remoteCoreUrl?: string;
+  /**
+   * @deprecated Ignored; calls before the initial sync are always queued.
+   * Still validated (`"queue"` or `"eager"`); `"eager"` logs a dev-mode
+   * warning. Remove it from your config. See {@link AiPreSyncBehavior}.
+   */
   preSyncBehavior?: AiPreSyncBehavior;
 }
 

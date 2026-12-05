@@ -1088,7 +1088,12 @@ describe("Remote integration", () => {
       cleanup();
     });
 
-    it("setAckを広告しないサーバーには、sync前のprovider変更を送らずWC_BINDABLE_SET_ACK_UNSUPPORTEDで拒否する", async () => {
+    // @wc-bindable/remote 0.10 / 0.11 rejected only the set-ack, with
+    // WC_BINDABLE_SET_ACK_UNSUPPORTED. Since 0.12 a sync response without
+    // the wire baseline (setAck among it) is refused at the handshake, like
+    // a declaration protocol mismatch: WC_BINDABLE_PROTOCOL_ERROR, and the
+    // proxy enters its terminal state.
+    it("setAckを広告しないサーバーのsync応答はhandshakeで拒否され、sync前のprovider変更は送られずWC_BINDABLE_PROTOCOL_ERRORでrejectされる", async () => {
       const { el, core, clientSent, cleanup } = createRemoteAi({
         rewriteServerMessage: (msg) => (msg.type === "sync"
           ? { ...msg, capabilities: { ...msg.capabilities, setAck: false } }
@@ -1104,13 +1109,15 @@ describe("Remote integration", () => {
       // client says it is: unchanged.
       expect(clientSent.some(m => m.type === "set")).toBe(false);
       expect(core.provider).toBeInstanceOf(OpenAiProvider);
-      expect((el.error as { code?: string } | null)?.code).toBe("WC_BINDABLE_SET_ACK_UNSUPPORTED");
+      expect((el.error as { code?: string } | null)?.code).toBe("WC_BINDABLE_PROTOCOL_ERROR");
 
-      // send() refuses instead of running on the server's previous provider.
+      // send() refuses instead of running on the server's previous provider:
+      // a refused handshake is not a transport failure, so it rejects.
       el.setAttribute("model", "claude-sonnet-4-20250514");
       el.prompt = "Hi";
-      await expect(el.send()).rejects.toMatchObject({ code: "WC_BINDABLE_SET_ACK_UNSUPPORTED" });
+      await expect(el.send()).rejects.toMatchObject({ code: "WC_BINDABLE_PROTOCOL_ERROR" });
       expect(fetchSpy).not.toHaveBeenCalled();
+      expect(wireKinds(clientSent)).toEqual(["sync"]);
 
       cleanup();
     });
@@ -1162,7 +1169,13 @@ describe("Remote integration", () => {
       cleanup();
     });
 
-    it("サーバーが応答しないまま既定の30秒が過ぎると、providerのackはTimeoutErrorになり、sendは送られずtransport failureとしてnullに決着する", async () => {
+    // The `sync` request has a deadline (syncTimeoutMs, 30 s) since
+    // @wc-bindable/remote 0.11, and since 0.13 the calls made since connecting
+    // reject with WC_BINDABLE_SYNC_TIMEOUT when it passes (0.11 / 0.12:
+    // PROTOCOL_ERROR). The proxy then enters its terminal state. Under 0.10
+    // there was no deadline; the `provider` ack's own 30 s timeout fired
+    // instead, as a code-less TimeoutError.
+    it("サーバーがsyncに応答しないまま30秒（syncTimeoutMs）が過ぎると、providerのackはWC_BINDABLE_SYNC_TIMEOUTになり、sendは送られずtransport failureとしてnullに決着する", async () => {
       vi.useFakeTimers();
       try {
         const { el, shell, clientSent, cleanup } = createRemoteAi();
@@ -1180,14 +1193,14 @@ describe("Remote integration", () => {
 
         await vi.advanceTimersByTimeAsync(1_000);
         expect(el.error).toBeInstanceOf(Error);
-        expect(el.error).toMatchObject({ name: "TimeoutError" });
-        // A timeout is a transport failure (_isTransportError), as for an
+        expect(el.error).toMatchObject({ code: "WC_BINDABLE_SYNC_TIMEOUT" });
+        // A sync timeout is a transport failure (_isTransportError), as for an
         // invoke: resolves null, the failure stays in `error`.
         await expect(waiting).resolves.toBeNull();
         // The provider change was never confirmed, so later calls still refuse
         // to run on the server's previous provider — the same way.
         await expect(el.send()).resolves.toBeNull();
-        expect(el.error).toMatchObject({ name: "TimeoutError" });
+        expect(el.error).toMatchObject({ code: "WC_BINDABLE_SYNC_TIMEOUT" });
         expect(clientSent.some(m => m.type === "cmd" && m.name === "send")).toBe(false);
 
         cleanup();
@@ -1196,7 +1209,41 @@ describe("Remote integration", () => {
       }
     });
 
-    it("providerのackのTimeoutErrorが別のエラーでel.errorから上書きされていれば、それで送れないsendはproviderのエラーをel.errorに戻す", async () => {
+    it("サーバーがsyncに応答しないと、保留中のsend（timeoutMs: 0）も30秒でWC_BINDABLE_SYNC_TIMEOUTのtransport failureとしてnullに決着し、以後のsendはTERMINAL_FAILURE", async () => {
+      vi.useFakeTimers();
+      try {
+        fetchSpy.mockImplementation(() => new Promise<Response>(() => {}));
+        const { el, shell, clientSent, cleanup } = createRemoteAi();
+        shell.dispose(); // the server never answers anything, sync included
+        document.body.appendChild(el);
+        el.setAttribute("model", "gpt-4o");
+        el.prompt = "Hi";
+        let settled = false;
+        const result = el.send().finally(() => { settled = true; });
+
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(settled).toBe(false);
+        expect(el.error).toBeNull();
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        await expect(result).resolves.toBeNull();
+        expect(el.error).toMatchObject({ code: "WC_BINDABLE_SYNC_TIMEOUT" });
+        expect(el.loading).toBe(false);
+
+        // The connection is unusable from here on (until the element is
+        // re-attached): a later send() settles at once the same way.
+        await expect(el.send()).resolves.toBeNull();
+        expect(el.error).toMatchObject({ code: "WC_BINDABLE_TERMINAL_FAILURE" });
+        expect(wireKinds(clientSent)).toEqual(["sync"]);
+        expect(fetchSpy).not.toHaveBeenCalled();
+
+        cleanup();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("providerのackのSYNC_TIMEOUTが別のエラーでel.errorから上書きされていれば、それで送れないsendはproviderのエラーをel.errorに戻す", async () => {
       vi.useFakeTimers();
       try {
         const { el, shell, cleanup } = createRemoteAi();
@@ -1205,12 +1252,14 @@ describe("Remote integration", () => {
         el.setAttribute("provider", "openai");
         await vi.advanceTimersByTimeAsync(30_000);
         const providerTimeout = el.error;
-        expect(providerTimeout).toMatchObject({ name: "TimeoutError" });
+        expect(providerTimeout).toMatchObject({ code: "WC_BINDABLE_SYNC_TIMEOUT" });
 
+        // The proxy is in its terminal state after the sync timeout, so the
+        // messages ack fails at once, with an error of its own.
         el.messages = [{ role: "user", content: "Earlier" }];
-        await vi.advanceTimersByTimeAsync(30_000);
-        expect(el.error).toMatchObject({ name: "TimeoutError" });
-        expect(el.error).not.toBe(providerTimeout); // the messages ack's own timeout
+        await vi.advanceTimersByTimeAsync(0);
+        expect(el.error).toMatchObject({ code: "WC_BINDABLE_TERMINAL_FAILURE" });
+        expect(el.error).not.toBe(providerTimeout);
 
         const errors: unknown[] = [];
         el.addEventListener("ai-agent:error", e => errors.push((e as CustomEvent).detail));
@@ -1227,7 +1276,11 @@ describe("Remote integration", () => {
       }
     });
 
-    it("config.remote.preSyncBehavior: \"eager\" で従来の即時送信に戻せる（互換サーバーなら結果は同じ）", async () => {
+    // `preSyncBehavior: "eager"` wrote these calls to the socket at once up
+    // to @wc-bindable/remote 0.12. 0.13 removed the mode; the setting is
+    // deprecated and ignored (config.ts).
+    it("config.remote.preSyncBehavior: \"eager\"（非推奨）は無視され、sync応答前の呼び出しはqueueと同じく保留されてから送られる", async () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
       setConfig({ remote: { preSyncBehavior: "eager" } });
       try {
         fetchSpy.mockResolvedValueOnce(jsonResponse({
@@ -1242,8 +1295,8 @@ describe("Remote integration", () => {
         el.prompt = "Hi";
         const result = el.send();
 
-        // Written immediately, behind the proxy's own sync request.
-        expect(wireKinds(clientSent)).toEqual(["sync", "set:provider"]);
+        // Not written immediately: nothing but the proxy's own sync request.
+        expect(wireKinds(clientSent)).toEqual(["sync"]);
 
         await expect(result).resolves.toBe("Answer");
         await settle();
@@ -1258,6 +1311,7 @@ describe("Remote integration", () => {
         cleanup();
       } finally {
         resetConfig();
+        warnSpy.mockRestore();
       }
     });
   });
@@ -1703,7 +1757,7 @@ describe("Remote integration", () => {
   });
 
   // -----------------------------------------------------------------------
-  // Transport failures are recognised by error.code (0.10 coded errors)
+  // Transport failures are recognised by error.code (coded by the proxy)
   // -----------------------------------------------------------------------
   describe("transport errorのerror.code判定", () => {
     it("send中にtransportがcloseするとWC_BINDABLE_TERMINAL_FAILUREでnullに決着しloadingが戻る", async () => {

@@ -1095,8 +1095,25 @@ describe("Ai (remote mode)", () => {
       cleanup();
     });
 
-    it("ws.sendのraw DOMException(InvalidStateError)はtransport error扱いでloading/streamingをリセットする", async () => {
-      const { el, core, cleanup } = createRemoteAi();
+    it("ws.sendのraw DOMException(InvalidStateError)はWC_BINDABLE_TERMINAL_FAILURE（causeに元の例外）のtransport error扱いでloading/streamingをリセットする", async () => {
+      const core = new AiCore();
+      const { client, server } = createMockTransportPair();
+      // native WebSocket.sendが投げうるraw DOMException
+      // （WebSocketClientTransport._closedが立つ前の競合窓）を、実物の
+      // RemoteCoreProxyの下のtransportで起こす。@wc-bindable/remote 0.11以降、
+      // proxyはそれをそのまま渡さず、TERMINAL_FAILUREのcauseとして返す。
+      const rawErr = new DOMException("Failed to execute 'send' on 'WebSocket'", "InvalidStateError");
+      let failSend = false;
+      const throwingClient: ClientTransport = {
+        send: (msg) => {
+          if (failSend && msg.type === "cmd" && msg.name === "send") throw rawErr;
+          client.send(msg);
+        },
+        onMessage: (handler) => client.onMessage(handler),
+      };
+      const shell = new RemoteShellProxy(core, server);
+      const el = document.createElement("ai-agent") as Ai;
+      (el as any)._connectRemote(throwingClient);
       document.body.appendChild(el);
       await flush();
       await flush();
@@ -1108,27 +1125,26 @@ describe("Ai (remote mode)", () => {
       expect(el.loading).toBe(true);
       expect(el.streaming).toBe(true);
 
-      // native WebSocket.sendが投げうるraw DOMException
-      // （WebSocketClientTransport._closedが立つ前の競合窓）をシミュレート
-      const rawErr = new DOMException("Failed to execute 'send' on 'WebSocket'", "InvalidStateError");
-      (el as any)._proxy.invokeWithOptions = () => Promise.reject(rawErr);
-
       const errors: any[] = [];
       el.addEventListener("ai-agent:error", (e: Event) => {
         errors.push((e as CustomEvent).detail);
       });
 
+      failSend = true;
       el.prompt = "Hello";
       el.setAttribute("model", "gpt-4o");
       const result = await el.send();
 
       // transport failure として扱われ、reject されず null が返り、状態がリセットされる
       expect(result).toBeNull();
-      expect(errors.length).toBeGreaterThan(0);
+      expect(el.error).toMatchObject({ code: "WC_BINDABLE_TERMINAL_FAILURE" });
+      expect((el.error as Error & { cause?: unknown }).cause).toBe(rawErr);
+      expect(errors).toContain(el.error);
       expect(el.loading).toBe(false);
       expect(el.streaming).toBe(false);
 
-      cleanup();
+      shell.dispose();
+      el.remove();
     });
 
     it("サーバー由来の業務エラー（'closed'/'disposed'を含む）はreject伝搬する", async () => {

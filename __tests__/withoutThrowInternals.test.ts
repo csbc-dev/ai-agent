@@ -1,7 +1,15 @@
 /**
  * `withoutThrowInternals` (`@csbc-dev/ai-agent/server`) against the real
- * `@wc-bindable/remote` 0.10 `RemoteShellProxy`, whose `throw` replies carry
- * the server's `stack` and `cause` chain (wc-bindable-protocol#38).
+ * `@wc-bindable/remote` `RemoteShellProxy`.
+ *
+ * Up to 0.10 the shell put the server's `stack` and `cause` chain on every
+ * `throw` reply (wc-bindable-protocol#38). Since 0.11 it leaves both out
+ * unless it is constructed with `includeStack` / `includeCause: true`, so the
+ * helper is defence in depth: it changes nothing behind a shell with the
+ * defaults, and it keeps both off the wire behind a shell that opts in (for
+ * example so that `onThrow` can log them). The tests that check the
+ * stripping therefore run the shell with `DISCLOSING`; the ones that pin the
+ * upstream default say so.
  *
  * Every frame is JSON round-tripped at the boundary like a WebSocket, and
  * `wire` records the frames as they leave the server — after the helper, so
@@ -11,6 +19,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { RemoteShellProxy, createRemoteCoreProxy } from "@wc-bindable/remote";
 import type {
   ClientTransport, ServerTransport, ClientMessage, ServerMessage, RemoteSerializedError,
+  RemoteShellProxyOptions,
 } from "@wc-bindable/remote";
 import { AiCore, withoutThrowInternals } from "../src/server";
 import type { AiContentPart, AiRequestOptions, IAiProvider } from "../src/server";
@@ -23,6 +32,12 @@ const TOP_FRAME = "serverTopFrame_5eed";
 const CAUSE_FRAME = "serverCauseFrame_5eed";
 /** Strings only the server may see. None of them may appear on the wire. */
 const SERVER_ONLY = [TOP_FRAME, CAUSE_FRAME, "/srv/app", "ECONNREFUSED", "10.0.0.9"];
+/**
+ * A shell that builds `throw` envelopes with the thrown error's `stack` and
+ * `cause` (both default to `false` since @wc-bindable/remote 0.11): the
+ * configuration in which the helper has something to remove.
+ */
+const DISCLOSING = { includeStack: true, includeCause: true } as const;
 
 /**
  * Like an upstream failure in Node: the thrown Error carries a `code` and a
@@ -97,15 +112,20 @@ function createWire(): {
 
 /**
  * Server Core + shell + a client-side RemoteCoreProxy. `wrap: false` hands
- * the shell the raw transport, which is what a server does today without
- * the helper.
+ * the shell the raw transport, which is what a server does without the
+ * helper. `shell` is passed to RemoteShellProxy (its defaults otherwise).
  */
-async function setup(options: { wrap?: boolean; onThrow?: (error: unknown) => void } = {}) {
-  const { wrap = true, onThrow } = options;
+async function setup(options: {
+  wrap?: boolean;
+  onThrow?: (error: unknown) => void;
+  shell?: Pick<RemoteShellProxyOptions, "includeStack" | "includeCause">;
+} = {}) {
+  const { wrap = true, onThrow, shell: shellOptions = {} } = options;
   const core = new GuardedCore();
   const { client, server, wire } = createWire();
   const shellLogs: string[] = [];
   const shell = new RemoteShellProxy(core, wrap ? withoutThrowInternals(server, { onThrow }) : server, {
+    ...shellOptions,
     logger: {
       warn: (msg: string) => { shellLogs.push(msg); },
       error: (msg: string) => { shellLogs.push(msg); },
@@ -134,10 +154,31 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     document.body.innerHTML = "";
   });
 
-  // If this starts failing, @wc-bindable/remote no longer sends `stack` /
-  // `cause` (wc-bindable-protocol#38 fixed) and the helper can be retired.
-  it("helperを通さないと、0.10のRemoteShellProxyはcommand / set-ackのthrow応答にサーバのstackとcauseを載せる（現状の確認）", async () => {
+  // wc-bindable-protocol#38, fixed in @wc-bindable/remote 0.11. Under 0.10
+  // these frames carried the server's stack and cause chain.
+  it("helperなしでも、既定のRemoteShellProxy（0.11以降）はcommand / set-ackのthrow応答にstackもcauseも載せない（上流の既定の確認）", async () => {
     const { core, shell, proxy, wire } = await setup({ wrap: false });
+    core.sendFailure = { thrown: serverError(), async: false };
+    core.providerFailure = serverError("provider refused");
+
+    const sendErr = await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
+    const setErr = await rejectionOf(proxy.setWithAck("provider", "openai"));
+
+    expect(throwFrames(wire).map((f) => f.error)).toStrictEqual([
+      { name: "Error", message: "quota check failed", code: "E_QUOTA" },
+      { name: "Error", message: "provider refused", code: "E_QUOTA" },
+    ]);
+    for (const marker of SERVER_ONLY) expect(JSON.stringify(wire)).not.toContain(marker);
+    // …and the client's rejections keep a stack of their own.
+    expect(String(sendErr.stack)).not.toContain(TOP_FRAME);
+    expect(String(setErr.stack)).not.toContain(TOP_FRAME);
+
+    shell.dispose();
+  });
+
+  // The configuration the helper exists for: a shell told to disclose.
+  it("helperなしでincludeStack / includeCause: trueのRemoteShellProxyは、throw応答にサーバのstackとcauseチェーンを載せる", async () => {
+    const { core, shell, proxy, wire } = await setup({ wrap: false, shell: DISCLOSING });
     core.sendFailure = { thrown: serverError(), async: false };
     core.providerFailure = serverError("provider refused");
 
@@ -158,12 +199,14 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     shell.dispose();
   });
 
+  // Behind a DISCLOSING shell unless a test says otherwise: with the shell's
+  // defaults there is no stack or cause for the helper to remove.
   describe("RemoteShellProxyを通したthrow応答", () => {
     it.each([
       ["同期throw", false],
       ["reject", true],
     ])("commandの%s: stackとcauseチェーンは外れ、name / message / codeは届く", async (_label, async) => {
-      const { core, shell, proxy, wire, shellLogs } = await setup();
+      const { core, shell, proxy, wire, shellLogs } = await setup({ shell: DISCLOSING });
       core.sendFailure = { thrown: serverError(), async };
 
       const err = await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
@@ -184,7 +227,7 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     });
 
     it("AiCore.send()の検証エラー（実物）は{ name, message }だけで届く", async () => {
-      const { shell, proxy, wire } = await setup();
+      const { shell, proxy, wire } = await setup({ shell: DISCLOSING });
 
       // No provider on the server Core: AiCore.send() throws before dispatch.
       const err = await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
@@ -198,7 +241,7 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     });
 
     it("set-ackの失敗（providerの代入、messagesの代入）も{ name, message }だけで届く", async () => {
-      const { shell, proxy, wire } = await setup();
+      const { shell, proxy, wire } = await setup({ shell: DISCLOSING });
 
       // Real AiCore setters: an unknown provider name, and a history the
       // server-side validateMessages refuses (the client proxy only checks
@@ -219,12 +262,15 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     });
 
     it("Errorでない値のthrow: envelopeのcause（thrownした値そのもの）も外れる", async () => {
-      const { core, shell, proxy, wire } = await setup();
+      const seen: unknown[] = [];
+      const { core, shell, proxy, wire } = await setup({ shell: DISCLOSING, onThrow: (error) => { seen.push(error); } });
       core.sendFailure = { thrown: { reason: "quota", host: "10.0.0.9" }, async: true };
 
       const err = await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
 
-      // RemoteShellProxy's canonical mapping for a non-Error throw.
+      // With includeCause the shell made the thrown value the cause…
+      expect(seen).toStrictEqual([{ name: "NonErrorThrow", message: "[object Object]", cause: { reason: "quota", host: "10.0.0.9" } }]);
+      // …and the browser gets RemoteShellProxy's canonical mapping without it.
       expect(throwFrames(wire)[0].error).toStrictEqual({ name: "NonErrorThrow", message: "[object Object]" });
       expect(JSON.stringify(wire)).not.toContain("10.0.0.9");
       expect(err.name).toBe("NonErrorThrow");
@@ -234,7 +280,7 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
 
     it("onThrowには外す前のenvelope（stack / cause入り）が渡り、そのenvelopeは書き換えない", async () => {
       const seen: unknown[] = [];
-      const { core, shell, proxy, wire } = await setup({ onThrow: (error) => { seen.push(error); } });
+      const { core, shell, proxy, wire } = await setup({ shell: DISCLOSING, onThrow: (error) => { seen.push(error); } });
       core.sendFailure = { thrown: serverError(), async: false };
       core.providerFailure = serverError("provider refused");
 
@@ -256,9 +302,29 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
       shell.dispose();
     });
 
+    it("既定のRemoteShellProxyでは、onThrowに渡るenvelopeにもstack / causeは無い（shellが作らないため）", async () => {
+      const seen: unknown[] = [];
+      const { core, shell, proxy, wire } = await setup({ onThrow: (error) => { seen.push(error); } });
+      core.sendFailure = { thrown: serverError(), async: false };
+      core.providerFailure = serverError("provider refused");
+
+      await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
+      await rejectionOf(proxy.setWithAck("provider", "openai"));
+
+      // onThrow gets the envelope the shell built, which is all the wire gets.
+      const expected = [
+        { name: "Error", message: "quota check failed", code: "E_QUOTA" },
+        { name: "Error", message: "provider refused", code: "E_QUOTA" },
+      ];
+      expect(seen).toStrictEqual(expected);
+      expect(throwFrames(wire).map((f) => f.error)).toStrictEqual(expected);
+
+      shell.dispose();
+    });
+
     it("onThrowが例外を投げても応答は届き、shellのloggerにも何も出ない", async () => {
       const onThrow = vi.fn(() => { throw new Error("log sink down"); });
-      const { core, shell, proxy, wire, shellLogs } = await setup({ onThrow });
+      const { core, shell, proxy, wire, shellLogs } = await setup({ shell: DISCLOSING, onThrow });
       core.sendFailure = { thrown: serverError(), async: false };
 
       const err = await rejectionOf(proxy.invoke("send", "Hi", { model: "gpt-4o" }));
@@ -399,13 +465,15 @@ describe("withoutThrowInternals（throw応答からサーバのstack / causeを�
     afterEach(() => { fetchSpy.mockRestore(); });
 
     function connectElement(core: AiCore, server: ServerTransport, client: ClientTransport) {
-      const shell = new RemoteShellProxy(core, server);
+      const shell = new RemoteShellProxy(core, server, DISCLOSING);
       const el = document.createElement("ai-agent") as Ai;
       (el as unknown as { _connectRemote(t: ClientTransport): void })._connectRemote(client);
       document.body.appendChild(el);
       return { el, shell };
     }
 
+    // The shell discloses (DISCLOSING), so the server's stack is in every
+    // envelope it builds; the helper is what keeps it out of the browser.
     it("send()のrejectとproviderのset-ack失敗（el.error）にサーバのstackが無い", async () => {
       const core = new GuardedCore();
       const { client, server, wire } = createWire();

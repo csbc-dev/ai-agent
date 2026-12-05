@@ -1,4 +1,5 @@
 import { raiseError } from "./raiseError.js";
+import { warnPreSyncBehaviorEagerIgnored } from "./debug.js";
 import { AiPreSyncBehavior, IConfig, IWritableConfig } from "./types.js";
 
 interface IInternalConfig extends IConfig {
@@ -44,9 +45,10 @@ function createDefaultConfig(): IInternalConfig {
       enableRemote: false,
       remoteSettingType: "config",
       remoteCoreUrl: "",
-      // Spec-conformant pre-sync queue (SPEC-extensions.md § Pre-sync call
-      // state machine), NOT the @wc-bindable/remote default ("eager"). See
-      // the comment in Ai._connectRemote.
+      // Deprecated and ignored: @wc-bindable/remote >= 0.13 always queues
+      // calls made before the initial sync (the spec's pre-sync state). Kept
+      // so existing configs and getConfig() readers keep working. See the
+      // comment in Ai._connectRemote.
       preSyncBehavior: "queue",
     },
   };
@@ -150,9 +152,11 @@ export function setConfig(partialConfig: IWritableConfig): void {
         raiseError(`setConfig: remote.remoteSettingType must be "env" or "config", got ${JSON.stringify(partialConfig.remote.remoteSettingType)}.`);
       }
     }
-    // Same reasoning: a typo here would otherwise reach
-    // createRemoteCoreProxy, which treats anything but "queue" as "eager" and
-    // would silently drop the spec-conformant pre-sync queue.
+    // Deprecated and ignored (@wc-bindable/remote 0.13 removed the option;
+    // calls before the initial sync are always queued). Still validated as
+    // before, so a config that setConfig accepted in 0.3 is accepted now and
+    // one it rejected is still rejected. "eager" used to change behavior and
+    // no longer does, so it gets a dev-mode warning.
     if ("preSyncBehavior" in partialConfig.remote) {
       if (
         partialConfig.remote.preSyncBehavior !== "queue" &&
@@ -160,6 +164,7 @@ export function setConfig(partialConfig: IWritableConfig): void {
       ) {
         raiseError(`setConfig: remote.preSyncBehavior must be "queue" or "eager", got ${JSON.stringify(partialConfig.remote.preSyncBehavior)}.`);
       }
+      if (partialConfig.remote.preSyncBehavior === "eager") warnPreSyncBehaviorEagerIgnored();
     }
     Object.assign(_config.remote, partialConfig.remote);
   }
