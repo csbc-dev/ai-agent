@@ -92,6 +92,35 @@ export class Ai extends HTMLElement {
         : p),
       { name: "trigger", event: "ai-agent:trigger-changed" },
     ],
+    // What a binding system may set (wc-bindable SPEC: inputs declare what is
+    // settable). `@wcstack/state` 1.21+ refuses to bind an undeclared member
+    // and never writes one declared only in `properties`, so `trigger` is in
+    // both lists. The Shell adds these on top of the Core's `provider` /
+    // `messages`; AiCore.wcBindable is left alone, since it is the remote
+    // declaration: in remote mode `prompt` and the options travel as `send`
+    // arguments, and declaring them there would let a client `set` them on
+    // the server's Core and change the declaration fingerprint.
+    //
+    // Declared: what one request asks for. Not declared: where and how the
+    // request goes, which stays in markup — `api-key` (development only; a
+    // key must not sit in page state), `forward-credentials` (sends the key
+    // to the server), `base-url`, `api-version`, `stream-options`.
+    inputs: [
+      ...AiCore.wcBindable.inputs!,
+      { name: "prompt" },
+      { name: "trigger" },
+      { name: "model", attribute: "model" },
+      { name: "system", attribute: "system" },
+      // The attribute is the inverse, `no-stream`.
+      { name: "stream" },
+      { name: "temperature", attribute: "temperature" },
+      { name: "maxTokens", attribute: "max-tokens" },
+      { name: "tools" },
+      { name: "toolChoice" },
+      { name: "maxToolRoundtrips" },
+      { name: "responseSchema" },
+      { name: "responseSchemaName" },
+    ],
   };
   static get observedAttributes(): string[] {
     return ["provider"];

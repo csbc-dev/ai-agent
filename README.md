@@ -302,6 +302,8 @@ These properties control inference execution:
 | `responseSchema` | `Record<string, any> \| null` | JSON Schema for structured output. JS property only. Mutually exclusive with `tools`. See [Structured output](#structured-output). |
 | `responseSchemaName` | `string` | Name tag forwarded to providers that accept it (default `"response"`). JS property only. |
 
+**Which of these a binding system can set.** `Ai.wcBindable.inputs` declares what one request asks for: `provider`, `messages`, `prompt`, `trigger`, `model`, `system`, `stream`, `temperature`, `maxTokens`, `tools`, `toolChoice`, `maxToolRoundtrips`, `responseSchema` and `responseSchemaName`. `trigger` is also a property, so a store sees it fall back to `false`. Where and how the request goes stays in markup and is not declared: `api-key` (development only; a key must not sit in page state), `forward-credentials`, `base-url`, `api-version` and `stream-options`. Binding systems that check the declaration refuse an undeclared member: `@wcstack/state` 1.21 and later fails the whole `<wcs-state>` on one (`[wcs/tag-member-unknown]`), and never writes a member declared only as a property. Set those from script, or as attributes.
+
 ## Architecture
 
 `@csbc-dev/ai-agent` follows the CSBC architecture.
