@@ -167,9 +167,17 @@ export class GoogleProvider implements IAiProvider {
         // upload or GCS URI). Arbitrary http(s) URLs are not accepted by the
         // API and will fail the request. Surface this early with a clear
         // error rather than letting Gemini return a cryptic 400.
+        //
+        // The URL is cut by code points, not UTF-16 units: a cut inside a
+        // surrogate pair (an emoji in the URL) would leave an unpaired
+        // surrogate in the message, which @wc-bindable/remote >= 0.13 does
+        // not accept as JSON. The message becomes AiCore.error, so in remote
+        // mode its update would be dropped and the browser's `error` would
+        // stay null.
+        const codePoints = Array.from(part.url);
         throw new Error(
           `[@csbc-dev/ai-agent] Google (Gemini) image input requires a data: URL (base64-encoded). ` +
-          `Received "${part.url.slice(0, 50)}${part.url.length > 50 ? "..." : ""}". ` +
+          `Received "${codePoints.slice(0, 50).join("")}${codePoints.length > 50 ? "..." : ""}". ` +
           `Fetch the image and encode it to a data: URL before passing it as content.`,
         );
       }

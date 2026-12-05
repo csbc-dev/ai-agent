@@ -142,8 +142,8 @@ describe("config", () => {
   });
 
   it("setConfig()でremote.preSyncBehaviorのqueue/eager以外（明示的undefinedを含む）を拒否する", () => {
-    // RemoteCoreProxy treats anything but "queue" as "eager", so a typo
-    // would silently drop the spec-conformant pre-sync queue.
+    // The setting is deprecated and ignored, but setConfig still rejects
+    // what it rejected before, so no config changes meaning on upgrade.
     expect(() => setConfig({ remote: { preSyncBehavior: "Queue" as any } }))
       .toThrow(/remote\.preSyncBehavior must be "queue" or "eager"/);
     expect(() => setConfig({ remote: { preSyncBehavior: undefined } as any }))
@@ -163,16 +163,41 @@ describe("config", () => {
       expect(config.remote.remoteCoreUrl).toBe("");
     });
 
-    it("preSyncBehaviorの既定はspec準拠のqueueで、eagerに上書きできる", () => {
-      expect(config.remote.preSyncBehavior).toBe("queue");
-      expect(getConfig().remote.preSyncBehavior).toBe("queue");
-      setConfig({ remote: { preSyncBehavior: "eager" } });
-      expect(config.remote.preSyncBehavior).toBe("eager");
-      expect(getConfig().remote.preSyncBehavior).toBe("eager");
-      // Other remote keys are untouched by a partial update.
-      expect(config.remote.remoteSettingType).toBe("config");
-      resetConfig();
-      expect(config.remote.preSyncBehavior).toBe("queue");
+    it("preSyncBehavior（非推奨・無視）: 既定はqueue、eagerも受け付けて読み返せる", () => {
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(config.remote.preSyncBehavior).toBe("queue");
+        expect(getConfig().remote.preSyncBehavior).toBe("queue");
+        setConfig({ remote: { preSyncBehavior: "eager" } });
+        expect(config.remote.preSyncBehavior).toBe("eager");
+        expect(getConfig().remote.preSyncBehavior).toBe("eager");
+        // Other remote keys are untouched by a partial update.
+        expect(config.remote.remoteSettingType).toBe("config");
+        resetConfig();
+        expect(config.remote.preSyncBehavior).toBe("queue");
+        // Whether it has any effect is pinned in aiRemoteIntegration.test.ts.
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it("preSyncBehavior: \"eager\"は開発時に一度だけ「無視される」と警告し、\"queue\"では警告しない", async () => {
+      // A fresh module graph: the warning is once per process.
+      vi.resetModules();
+      const fresh = await import("../src/config");
+      const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        fresh.setConfig({ remote: { preSyncBehavior: "queue" } });
+        expect(warnSpy).not.toHaveBeenCalled();
+        fresh.setConfig({ remote: { preSyncBehavior: "eager" } });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+        expect(String(warnSpy.mock.calls[0][0])).toMatch(/^\[@csbc-dev\/ai-agent\] remote\.preSyncBehavior "eager" is deprecated and ignored/);
+        fresh.setConfig({ remote: { preSyncBehavior: "eager" } });
+        expect(warnSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        warnSpy.mockRestore();
+        fresh.resetConfig();
+      }
     });
 
     it("setConfig()でremote設定を変更できる", () => {
@@ -1232,6 +1257,7 @@ describe("Ai (ai-agent)", () => {
         "WC_BINDABLE_DISPOSED",
         "WC_BINDABLE_TIMEOUT",
         "WC_BINDABLE_PRE_SYNC_QUEUE_FULL",
+        "WC_BINDABLE_SYNC_TIMEOUT",
       ])("%s はtransport error", (code) => {
         expect(isTransport(coded(code))).toBe(true);
       });
@@ -1241,6 +1267,7 @@ describe("Ai (ai-agent)", () => {
         "WC_BINDABLE_PROTOCOL_ERROR",
         "WC_BINDABLE_INVALID_ACK_OPTIONS",
         "WC_BINDABLE_SET_ACK_UNSUPPORTED",
+        "WCB_REMOTE_PENDING_LIMIT",
         "WC_BINDABLE_ABORTED",
         "WC_BINDABLE_REMOTE_THROW",
         "WC_BINDABLE_UNDECLARED_COMMAND",
@@ -1254,15 +1281,19 @@ describe("Ai (ai-agent)", () => {
         expect(isTransport(coded("WC_BINDABLE_REMOTE_THROW", "Transport closed"))).toBe(false);
         expect(isTransport(coded("WC_BINDABLE_REMOTE_THROW", "WebSocketClientTransport: connection is closed"))).toBe(false);
         expect(isTransport(Object.assign(named("TimeoutError", "timed out"), { code: "WC_BINDABLE_PROTOCOL_ERROR" }))).toBe(false);
-        // 0.10 builds these two with codes; the message alone no longer counts.
         expect(isTransport(new Error("Transport closed"))).toBe(false);
         expect(isTransport(new Error("RemoteCoreProxy disposed"))).toBe(false);
       });
 
-      it("codeのない生のtransport例外とcodeのないTimeoutErrorは従来どおりtransport error", () => {
-        expect(isTransport(new DOMException("Failed to execute 'send' on 'WebSocket'", "InvalidStateError"))).toBe(true);
-        expect(isTransport(new Error("WebSocketClientTransport: connection is closed"))).toBe(true);
-        expect(isTransport(named("TimeoutError", "RemoteCoreProxy: invoke(\"send\") timed out after 1ms"))).toBe(true);
+      it("codeのない例外は名前やmessageにかかわらずtransport errorではない（0.11以降、proxyが作る失敗は全てcode付き）", () => {
+        // @wc-bindable/remote 0.10 built these three without a code, and
+        // <ai-agent> matched them by type / name / message prefix. Since 0.11
+        // a transport send() throw is TERMINAL_FAILURE (the raw error is its
+        // `cause`) and a timeout is TIMEOUT, so a code-less error can only
+        // come from the server, and must not pass for a transport failure.
+        expect(isTransport(new DOMException("Failed to execute 'send' on 'WebSocket'", "InvalidStateError"))).toBe(false);
+        expect(isTransport(new Error("WebSocketClientTransport: connection is closed"))).toBe(false);
+        expect(isTransport(named("TimeoutError", "RemoteCoreProxy: invoke(\"send\") timed out after 1ms"))).toBe(false);
       });
 
       it("codeのないサーバー側エラーやError以外の値はtransport errorではない", () => {

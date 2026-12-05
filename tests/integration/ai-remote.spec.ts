@@ -188,10 +188,12 @@ test.describe("<ai-agent> removed during a remote send()", () => {
   });
 });
 
-// The server wraps its transport in withoutThrowInternals (like
+// The server's shell includes the stack and cause in its `throw` envelopes,
+// and its transport is wrapped in withoutThrowInternals (like
 // examples/remote/server), so a `throw` reply reaches the browser without the
-// server's stack trace or cause chain (wc-bindable-protocol#38), while the
-// stack still reaches the server's onThrow.
+// server's stack trace or cause chain, while the stack still reaches the
+// server's onThrow. (A shell with @wc-bindable/remote's defaults would not
+// build them at all; the wrapper is what keeps them off the wire here.)
 test("a send() the server refuses: the throw reply carries no stack or cause", async ({ page }) => {
   // Every `throw` reply's error as the browser received it off the WebSocket.
   const throwReplies: unknown[] = [];

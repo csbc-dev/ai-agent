@@ -3,9 +3,9 @@
  *
  * - Serves static files (dist + test HTML) via HTTP
  * - Provides /api/ai endpoint that returns mock OpenAI-compatible responses
- * - Runs a WebSocket server with AiCore connected through RemoteShellProxy,
- *   over a transport wrapped in withoutThrowInternals (as in
- *   examples/remote/server)
+ * - Runs a WebSocket server with AiCore connected through RemoteShellProxy
+ *   (with includeStack / includeCause), over a transport wrapped in
+ *   withoutThrowInternals (as in examples/remote/server)
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -77,7 +77,7 @@ function buildStreamResponse(prompt: string): string {
 export function startServer(port: number): Promise<{
   close: () => Promise<void>;
   port: number;
-  /** The error of every `throw` reply as onThrow got it: before stack / cause are stripped. */
+  /** The error of every `throw` reply as onThrow got it: the shell's envelope, with stack / cause, before they are stripped. */
   thrown: unknown[];
 }> {
   const thrown: unknown[] = [];
@@ -197,13 +197,15 @@ export function startServer(port: number): Promise<{
     wss.on("connection", (ws) => {
       const core = new AiCore();
       core.provider = "openai";
-      // Keep the server's stack / cause out of the `throw` replies
-      // (wc-bindable-protocol#38). onThrow records what the browser no longer
-      // receives, for the spec to check, instead of logging it.
+      // Like examples/remote/server: the shell includes the thrown error's
+      // stack / cause in its `throw` envelopes (both default to false since
+      // @wc-bindable/remote 0.11) so that onThrow gets them, and
+      // withoutThrowInternals, the last hop, keeps them off the wire. onThrow
+      // records each envelope, for the spec to check, instead of logging it.
       const transport = withoutThrowInternals(createWsServerTransport(ws), {
         onThrow: (error) => thrown.push(error),
       });
-      new RemoteShellProxy(core, transport);
+      new RemoteShellProxy(core, transport, { includeStack: true, includeCause: true });
     });
 
     server.listen(port, () => {
