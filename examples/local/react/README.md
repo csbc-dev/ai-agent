@@ -26,8 +26,8 @@ Edit `.env` (see [`.env.example`](.env.example)):
 
 ## Things this example demonstrates
 
-- `useWcBindable<AiAgent, AiAgentValues>()` — a `[ref, values]` pair; `values` is a reactive snapshot of `content` / `messages` / `usage` / `loading` / `streaming` / `error`.
+- `useWcBindable<AiAgent, AiAgentValues>()` — a `[ref, values, element]` tuple; `ref` is a callback ref, `element` is the bound `<ai-agent>` (`null` until attached), and `values` is a reactive snapshot of `content` / `messages` / `usage` / `loading` / `streaming` / `error`.
 - Streaming `content` re-renders the component on every rAF-batched chunk.
-- Commands run through the ref: `aiRef.current.prompt = "…"` then `aiRef.current.send()`.
+- Commands run through the element: `ai.prompt = "…"` then `ai.send()`.
 - JSX intrinsic-element augmentation for `<ai-agent>` / `<ai-message>` in [`src/ai-agent.d.ts`](src/ai-agent.d.ts).
 - No `useEffect`, no manual `fetch`, no SSE parsing — the async work lives in `AiCore`.

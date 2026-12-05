@@ -26,10 +26,11 @@ function errorText(err: unknown): string {
 }
 
 export default function App() {
-  // useWcBindable returns a ref to attach to the element and a reactive
-  // snapshot of its wcBindable properties. `content` updates on every
-  // streaming chunk (rAF-batched by AiCore).
-  const [aiRef, values] = useWcBindable<AiAgent, AiAgentValues>();
+  // useWcBindable returns a callback ref to attach to the element, a reactive
+  // snapshot of its wcBindable properties, and the element itself (null until
+  // React attaches it). `content` updates on every streaming chunk
+  // (rAF-batched by AiCore).
+  const [aiRef, values, ai] = useWcBindable<AiAgent, AiAgentValues>();
   const [input, setInput] = useState("");
 
   const { content, messages, usage, loading, streaming, error } = values;
@@ -37,7 +38,8 @@ export default function App() {
 
   function send() {
     const text = input.trim();
-    const el = aiRef.current;
+    // Commands go through the element: the callback ref has no `.current`.
+    const el = ai;
     if (!text || loading || !el) return;
     setInput("");
     // `prompt` is a plain JS property on the element; `send()` runs the
