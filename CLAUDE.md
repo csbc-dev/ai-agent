@@ -188,7 +188,11 @@ A headless barrel with no `HTMLElement`, so it loads under plain Node: `AiCore`,
 | inputs | `provider` / `messages` | — |
 | commands | `send` (async) / `abort` | — |
 
-The Shell (`Ai.wcBindable`) adds a `trigger` property (`ai-agent:trigger-changed`) on top of the above.
+The Shell (`Ai.wcBindable`) adds a `trigger` property (`ai-agent:trigger-changed`) on top of the above, and declares the inputs that decide one request: `prompt`, `trigger` (in both lists, like `<wcs-fetch>`), `model`, `system`, `stream`, `temperature`, `maxTokens`, `tools`, `toolChoice`, `maxToolRoundtrips`, `responseSchema`, `responseSchemaName`.
+
+- **Do not add these to `AiCore.wcBindable`.** It is the remote declaration: in remote mode `prompt` and the options travel as `send` arguments, and declaring them on the Core would let a client `set` them on the server's Core and change the declaration fingerprint.
+- **Do not declare `apiKey`, `forwardCredentials`, `baseUrl`, `apiVersion`, `streamOptions`.** Where and how the request goes stays in markup; a key must not sit in page state.
+- An undeclared member breaks `@wcstack/state` 1.21+ at its defaults: one unknown member fails the whole `<wcs-state>`, and a member only in `properties` is never written. [`__tests__/wcstackState.test.ts`](__tests__/wcstackState.test.ts) binds the element as `examples/*/wcstack-state` do, to catch that.
 
 ### Responsibilities by layer
 
