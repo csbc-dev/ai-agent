@@ -330,8 +330,8 @@ describe("Ai (ai-agent)", () => {
   });
 
   it("wcBindableプロパティにtriggerが含まれる", () => {
-    expect(Ai.wcBindable.properties).toHaveLength(7);
-    expect(Ai.wcBindable.properties[6].name).toBe("trigger");
+    expect(Ai.wcBindable.properties).toHaveLength(8);
+    expect(Ai.wcBindable.properties[7].name).toBe("trigger");
   });
 
   it("observedAttributesにproviderが含まれる", () => {

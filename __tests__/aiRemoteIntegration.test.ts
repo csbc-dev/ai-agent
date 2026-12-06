@@ -2297,4 +2297,133 @@ describe("Remote integration", () => {
       });
     });
   });
+  // -----------------------------------------------------------------------
+  // finishReason (declared output, like usage)
+  // -----------------------------------------------------------------------
+  describe("finishReason", () => {
+    const cutOff = () => jsonResponse({
+      choices: [{ message: { content: "Here is the fo" }, finish_reason: "length" }],
+      usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+    });
+
+    it("サーバーの値がクライアントに届く: 切れた応答は length、エラーなし", async () => {
+      fetchSpy.mockResolvedValueOnce(cutOff());
+      const { el, core, clientSent, shellWarnings, cleanup } = createRemoteAi();
+      document.body.appendChild(el);
+      await settle();
+      expect(el.finishReason).toBeNull();
+
+      core.provider = "openai";
+      el.setAttribute("model", "gpt-4o");
+      el.stream = false;
+      el.prompt = "A sign-up form, please.";
+
+      const events: Array<[string, unknown]> = [];
+      for (const prop of Ai.wcBindable.properties) {
+        el.addEventListener(prop.event, (e: Event) => events.push([prop.name, (e as CustomEvent).detail]));
+      }
+
+      const result = await el.send();
+      await settle();
+
+      expect(result).toBe("Here is the fo");
+      expect(el.error).toBeNull();
+      expect(core.finishReason).toBe("length");
+      expect(el.finishReason).toBe("length");
+      expect(el.messages.at(-1)!.finishReason).toBe("length");
+
+      // 要素のイベント: 開始時の null、確定値の順。確定値は loading:false より前に届く。
+      const finish = events.filter(([name]) => name === "finishReason").map(([, detail]) => detail);
+      expect(finish).toEqual([null, "length"]);
+      const names = events.map(([name, detail]) => (name === "loading" || name === "finishReason" ? `${name}:${detail}` : name));
+      expect(names.indexOf("finishReason:length")).toBeLessThan(names.lastIndexOf("loading:false"));
+
+      // クライアントは finishReason を設定も呼び出しもしない（出力だけ）。
+      expect(wireKinds(clientSent).some(k => k.includes("finishReason"))).toBe(false);
+      expect(shellWarnings).toEqual([]);
+
+      cleanup();
+    });
+
+    it("次の send() の開始で null に戻り、中断された send() では null のまま", async () => {
+      fetchSpy.mockResolvedValueOnce(cutOff());
+      const { el, core, cleanup } = createRemoteAi();
+      document.body.appendChild(el);
+      await settle();
+      core.provider = "openai";
+      el.setAttribute("model", "gpt-4o");
+      el.stream = false;
+      el.prompt = "one";
+      await el.send();
+      await settle();
+      expect(el.finishReason).toBe("length");
+
+      hangingFetchUntilAbort();
+      el.prompt = "two";
+      const pending = el.send();
+      await settle();
+      expect(el.loading).toBe(true);
+      expect(el.finishReason).toBeNull();
+
+      el.abort();
+      await expect(pending).resolves.toBeNull();
+      await settle();
+
+      expect(el.loading).toBe(false);
+      expect(el.finishReason).toBeNull();
+      expect(core.finishReason).toBeNull();
+      expect(el.error).toBeNull();
+
+      cleanup();
+    });
+
+    it("後から接続した要素は、最初の sync で値を受け取る", async () => {
+      fetchSpy.mockResolvedValueOnce(cutOff());
+      const { el, core, connect, cleanup } = createRemoteAi({ deferConnect: true });
+      core.provider = "openai";
+      await core.send("A sign-up form, please.", { model: "gpt-4o", stream: false });
+      expect(core.finishReason).toBe("length");
+
+      connect();
+      document.body.appendChild(el);
+      await settle();
+
+      expect(el.finishReason).toBe("length");
+
+      cleanup();
+    });
+
+    it("finishReason を送らないサーバー（古い版）では null のまま動く", async () => {
+      fetchSpy.mockResolvedValueOnce(cutOff());
+      // An older server does not declare the property: its sync has no such
+      // value and it never sends the update.
+      const rewriteServerMessage = (msg: ServerMessage): ServerMessage | null => {
+        if (msg.type === "sync") {
+          const { finishReason: _dropped, ...values } = msg.values as Record<string, unknown>;
+          return { ...msg, values } as ServerMessage;
+        }
+        if (msg.type === "update" && msg.name === "finishReason") return null;
+        return msg;
+      };
+      const { el, core, cleanup } = createRemoteAi({ rewriteServerMessage });
+      document.body.appendChild(el);
+      await settle();
+      expect(el.finishReason).toBeNull();
+
+      core.provider = "openai";
+      el.setAttribute("model", "gpt-4o");
+      el.stream = false;
+      el.prompt = "A sign-up form, please.";
+      const result = await el.send();
+      await settle();
+
+      expect(result).toBe("Here is the fo");
+      expect(el.finishReason).toBeNull();
+      expect(el.error).toBeNull();
+      // The reason is still on the history entry.
+      expect(el.messages.at(-1)!.finishReason).toBe("length");
+
+      cleanup();
+    });
+  });
 });

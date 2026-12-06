@@ -245,6 +245,7 @@ export class AiCore extends EventTarget {
       { name: "content", event: "ai-agent:content-changed" },
       { name: "messages", event: "ai-agent:messages-changed" },
       { name: "usage", event: "ai-agent:usage-changed" },
+      { name: "finishReason", event: "ai-agent:finish-reason-changed" },
       { name: "loading", event: "ai-agent:loading-changed" },
       { name: "streaming", event: "ai-agent:streaming-changed" },
       { name: "error", event: "ai-agent:error" },
@@ -263,6 +264,7 @@ export class AiCore extends EventTarget {
   private _content: string = "";
   private _messages: AiMessage[] = [];
   private _usage: AiUsage | null = null;
+  private _finishReason: AiFinishReason | null = null;
   private _loading: boolean = false;
   private _streaming: boolean = false;
   private _error: AiCoreError = null;
@@ -290,6 +292,16 @@ export class AiCore extends EventTarget {
 
   get content(): string { return this._content; }
   get usage(): AiUsage | null { return this._usage; }
+  /**
+   * Why the answer of the last completed `send()` ended — the
+   * `finishReason` of the assistant message that `send()` returned
+   * (`"length"` for an answer cut off at the token limit, `"safety"` for a
+   * refusal, …). `null` before the first answer, while a `send()` is
+   * running (it is reset at the start, and the intermediate turns of a
+   * tool-use loop are not reported here), after a `send()` that was aborted
+   * or failed, and when the provider reported no reason.
+   */
+  get finishReason(): AiFinishReason | null { return this._finishReason; }
   get loading(): boolean { return this._loading; }
   get streaming(): boolean { return this._streaming; }
   get error(): AiCoreError { return this._error; }
@@ -405,6 +417,14 @@ export class AiCore extends EventTarget {
     this._usage = usage;
     this._target.dispatchEvent(new CustomEvent("ai-agent:usage-changed", {
       detail: usage,
+      bubbles: true,
+    }));
+  }
+
+  private _setFinishReason(finishReason: AiFinishReason | null): void {
+    this._finishReason = finishReason;
+    this._target.dispatchEvent(new CustomEvent("ai-agent:finish-reason-changed", {
+      detail: finishReason,
       bubbles: true,
     }));
   }
@@ -562,6 +582,10 @@ export class AiCore extends EventTarget {
     this._setStreaming(false);
     this._setError(null);
     this._setUsage(null);
+    // Reset with usage: until this send() completes there is no answer whose
+    // ending it could describe. An abort or a failure leaves it at null,
+    // because the history is rolled back and nothing was answered.
+    this._setFinishReason(null);
 
     // Track messages pushed by *this* invocation so concurrent sends rolling back
     // don't touch each other's history. Incoming messages are deep-copied so
@@ -671,6 +695,12 @@ export class AiCore extends EventTarget {
           // Either model did not request more tools, or tool use is disabled
           // for this call (maxToolRoundtrips === 0) and we are ignoring any
           // tool_calls the provider returned out of contract.
+          //
+          // Publish why this answer ended before `loading` falls, so a
+          // consumer reacting to `loading === false` already reads it. It is
+          // the same value as the stored message's `finishReason`; a provider
+          // that reported none leaves it at null.
+          this._setFinishReason(turn.finishReason ?? null);
           this._setLoading(false);
           return lastAssistantContent;
         }

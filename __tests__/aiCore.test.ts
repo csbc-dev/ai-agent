@@ -60,9 +60,9 @@ describe("AiCore", () => {
   it("wcBindableプロパティが正しく定義されている", () => {
     expect(AiCore.wcBindable.protocol).toBe("wc-bindable");
     expect(AiCore.wcBindable.version).toBe(1);
-    expect(AiCore.wcBindable.properties).toHaveLength(6);
+    expect(AiCore.wcBindable.properties).toHaveLength(7);
     const names = AiCore.wcBindable.properties.map(p => p.name);
-    expect(names).toEqual(["content", "messages", "usage", "loading", "streaming", "error"]);
+    expect(names).toEqual(["content", "messages", "usage", "finishReason", "loading", "streaming", "error"]);
   });
 
   it("初期状態が正しい", () => {
@@ -70,6 +70,7 @@ describe("AiCore", () => {
     expect(core.content).toBe("");
     expect(core.messages).toEqual([]);
     expect(core.usage).toBeNull();
+    expect(core.finishReason).toBeNull();
     expect(core.loading).toBe(false);
     expect(core.streaming).toBe(false);
     expect(core.error).toBeNull();
