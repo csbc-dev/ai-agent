@@ -1013,21 +1013,41 @@ export class AiCore extends EventTarget {
 
   private _mergeUsage(existing: AiUsage | undefined, incoming: Partial<AiUsage>): AiUsage {
     // Streaming providers may emit usage incrementally, so preserve previously known fields.
-    const merged = {
+    const merged: AiUsage = {
       promptTokens: incoming.promptTokens ?? existing?.promptTokens ?? 0,
       completionTokens: incoming.completionTokens ?? existing?.completionTokens ?? 0,
       totalTokens: 0,
     };
     merged.totalTokens = merged.promptTokens + merged.completionTokens;
+    // Optional counts (prompt-cache accounting): the latest reported value
+    // wins, like the fields above. A count nobody reported gets no key —
+    // `usage` goes over the remote wire, which refuses `undefined`.
+    const cacheReadTokens = incoming.cacheReadTokens ?? existing?.cacheReadTokens;
+    if (cacheReadTokens !== undefined) merged.cacheReadTokens = cacheReadTokens;
+    const cacheCreationTokens = incoming.cacheCreationTokens ?? existing?.cacheCreationTokens;
+    if (cacheCreationTokens !== undefined) merged.cacheCreationTokens = cacheCreationTokens;
     return merged;
   }
 
   private _accumulateUsage(existing: AiUsage | null, incoming: AiUsage): AiUsage {
     if (!existing) return { ...incoming };
-    return {
+    // Sum across the turns of one send() (the tool-use loop makes several
+    // provider calls).
+    const total: AiUsage = {
       promptTokens: existing.promptTokens + incoming.promptTokens,
       completionTokens: existing.completionTokens + incoming.completionTokens,
       totalTokens: existing.totalTokens + incoming.totalTokens,
     };
+    // An optional count (prompt-cache accounting) is carried once any turn
+    // reported it; a turn that did not report it adds nothing. A count nobody
+    // reported gets no key — `usage` goes over the remote wire, which
+    // refuses `undefined`.
+    if (existing.cacheReadTokens !== undefined || incoming.cacheReadTokens !== undefined) {
+      total.cacheReadTokens = (existing.cacheReadTokens ?? 0) + (incoming.cacheReadTokens ?? 0);
+    }
+    if (existing.cacheCreationTokens !== undefined || incoming.cacheCreationTokens !== undefined) {
+      total.cacheCreationTokens = (existing.cacheCreationTokens ?? 0) + (incoming.cacheCreationTokens ?? 0);
+    }
+    return total;
   }
 }
