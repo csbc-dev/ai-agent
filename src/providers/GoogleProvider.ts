@@ -341,6 +341,13 @@ export class GoogleProvider implements IAiProvider {
     const promptTokens = Number(usage.promptTokenCount) || 0;
     const completionTokens = Number(usage.candidatesTokenCount) || 0;
     const totalTokens = Number(usage.totalTokenCount) || (promptTokens + completionTokens);
-    return { promptTokens, completionTokens, totalTokens };
+    const result: AiUsage = { promptTokens, completionTokens, totalTokens };
+    // `promptTokenCount` is the whole input; `cachedContentTokenCount` is the
+    // part of it that came from cached content. The key is set only for a
+    // count the API reported (0 included), never as `undefined`: `usage`
+    // goes over the remote wire. `cacheCreationTokens` is never set.
+    const cached = usage.cachedContentTokenCount;
+    if (typeof cached === "number" && Number.isFinite(cached) && cached >= 0) result.cacheReadTokens = cached;
+    return result;
   }
 }

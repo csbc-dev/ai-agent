@@ -282,7 +282,7 @@ These properties represent the current inference state and are the main CSBC sur
 |----------|------|-------------|
 | `content` | `string` | Current response text. **Updates on every streaming chunk** (~60fps via rAF batching) |
 | `messages` | `AiMessage[]` | Full conversation history (user + assistant). Updated on send and completion. Stored assistant entries carry a normalized `finishReason` (`"stop" \| "length" \| "tool_use" \| "safety" \| "other"`) — see [Error contract §Safety refusals](#safety-refusals-are-not-errors). |
-| `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }`, summed over the provider calls of one `send()`. With Anthropic it also carries `cacheReadTokens` / `cacheCreationTokens` when the API reports them; those are **not** part of `promptTokens` — see [Usage and the prompt cache](#usage-and-the-prompt-cache). |
+| `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }`, summed over the provider calls of one `send()`. `promptTokens` is the whole input, the cached part included; `cacheReadTokens` / `cacheCreationTokens` say how much of it went through the prompt cache, when the provider reports that — see [Usage and the prompt cache](#usage-and-the-prompt-cache). |
 | `finishReason` | `AiFinishReason \| null` | Why the answer of the last completed `send()` ended: `"stop"`, `"length"` (cut off at the token limit — **not an error**, `error` stays `null`), `"safety"`, `"tool_use"` or `"other"`. `null` while a `send()` is running, after an aborted or failed one, and when the provider reported no reason. See [Reading why an answer ended](#reading-why-an-answer-ended). |
 | `loading` | `boolean` | `true` from send to completion or error |
 | `streaming` | `boolean` | `true` from stream start (after HTTP response headers) to stream completion. Stays `false` for the entire call when `no-stream` is set. |
@@ -1539,11 +1539,11 @@ interface AiUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
-  // Prompt-cache counts. Present only when the provider reports them
-  // (Anthropic); absent otherwise. On Anthropic they are not included in
-  // promptTokens / totalTokens — see "Usage and the prompt cache".
+  // Prompt-cache counts: the parts of promptTokens that were read from the
+  // cache and written to it. Present only when the provider reports them;
+  // absent otherwise — see "Usage and the prompt cache".
   cacheReadTokens?: number;
-  cacheCreationTokens?: number;
+  cacheCreationTokens?: number;   // Anthropic only
 }
 
 interface AiHttpError {
@@ -1634,6 +1634,7 @@ What a model does with a field is between you and the provider: the library send
 - Endpoint: `{base-url}/v1/chat/completions`
 - Auth: `Authorization: Bearer {api-key}`
 - Streaming: SSE with `data: {"choices":[{"delta":{"content":"..."}}]}` and `data: [DONE]`
+- Cached input: `usage.prompt_tokens_details.cached_tokens` is reported as `usage.cacheReadTokens`, see [Usage and the prompt cache](#usage-and-the-prompt-cache)
 - Usage: `stream_options: { include_usage: true }` requests usage in the final chunk. Emitted **only when `base-url` is unset by default** — custom `base-url` values are treated as potentially-incompatible (older Ollama / vLLM builds 400 on the field), so streaming `usage` is silently dropped against a transparent OpenAI proxy unless you opt in via `stream-options="always"`. See below.
 
 #### `stream-options` attribute
@@ -1672,7 +1673,7 @@ The same control is available as `AiRequestOptions.streamOptions` for direct `Ai
   - Thinking blocks in an answer are skipped: they are not in `content` or `messages`, and a tool loop does not send them back. With thinking on, tool loops ran to the final answer on Haiku 5.5, Sonnet 5.5 and Opus 5.5.
 - System: extracted from messages and placed in top-level `system` field
 - Streaming: SSE with event types (`content_block_delta`, `message_start`, `message_delta`, `message_stop`)
-- Usage: `input_tokens` from `message_start`, `output_tokens` from `message_delta` — merged by Core
+- Usage: the input counts from `message_start` (and from `message_delta` when it repeats them), `output_tokens` from `message_delta` — merged by Core. `promptTokens` is `input_tokens` plus the two cache counts, see [Usage and the prompt cache](#usage-and-the-prompt-cache)
 - Default `max_tokens`: 4096
 - Structured output: `responseSchema` is sent as `output_config.format` (`json_schema`), see [Structured output](#structured-output). An Anthropic-compatible endpoint behind `base-url` has to implement that field.
 - Prompt caching: set `providerHints.anthropic.cacheControl` on any `AiMessage` to mark a cache breakpoint — the wire representation of that message gets `cache_control: { type: "ephemeral" }` on its last content block (see [Provider hints](#provider-hints) below). Ignored by all other providers.
@@ -1712,20 +1713,24 @@ The hint is intentionally permissive (no schema validation) so that new `cache_c
 
 #### Usage and the prompt cache
 
-The Messages API reports `input_tokens` as the **uncached remainder** of the input. Tokens read from the prompt cache and tokens written to it are reported next to it, not inside it. `usage` keeps that split:
+`promptTokens` is the **whole input** of a call for every provider, the part that went through the prompt cache included. `cacheReadTokens` and `cacheCreationTokens` say how much of it was read from the cache and how much was written to it. They are parts of `promptTokens`, not additions to it.
 
-| `AiUsage` field | Anthropic field | Meaning |
-|---|---|---|
-| `promptTokens` | `input_tokens` | Input tokens that were neither read from the cache nor written to it |
-| `cacheReadTokens` | `cache_read_input_tokens` | Input tokens served from the cache |
-| `cacheCreationTokens` | `cache_creation_input_tokens` | Input tokens written to the cache |
-| `completionTokens` | `output_tokens` | Output tokens |
-| `totalTokens` | — | `promptTokens + completionTokens` (cache tokens are not included) |
+| `AiUsage` field | Anthropic | OpenAI / Azure | Google | Meaning |
+|---|---|---|---|---|
+| `promptTokens` | `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` | `prompt_tokens` | `promptTokenCount` | All input tokens of the call |
+| `cacheReadTokens` | `cache_read_input_tokens` | `prompt_tokens_details.cached_tokens` | `cachedContentTokenCount` | The part of `promptTokens` served from the cache |
+| `cacheCreationTokens` | `cache_creation_input_tokens` | — | — | The part of `promptTokens` written to the cache |
+| `completionTokens` | `output_tokens` | `completion_tokens` | `candidatesTokenCount` | Output tokens |
+| `totalTokens` | `promptTokens + completionTokens` | `total_tokens` | `totalTokenCount` | Input and output together |
 
-- **The whole input of a call is `promptTokens + cacheReadTokens + cacheCreationTokens`.** With caching in effect, `promptTokens` alone can be two orders of magnitude smaller than what the model read. Use the sum when you show the input size or estimate cost (cache reads and writes are priced differently from plain input).
+- **Anthropic reports the input in three parts, and the provider adds them up.** The Messages API's `input_tokens` is only the uncached remainder; with caching in effect it can be two orders of magnitude smaller than what the model read. The uncached part is `promptTokens - cacheReadTokens - cacheCreationTokens`.
+- **To estimate cost, use the parts.** Cache reads and cache writes are priced differently from plain input.
 - **A cache hit shows up as `cacheReadTokens > 0`.** A reported `0` is kept, so `cacheReadTokens: 0` on every request is the sign that the prefix is not being reused.
-- **The two fields are optional.** They are present when the API reports them and absent otherwise, for example behind a proxy that strips them. The other providers never set them; their `promptTokens` is whatever each provider reports as its prompt count.
+- **The two fields are optional.** They are present when the API reports them and absent otherwise: behind a proxy that strips them, or from an OpenAI-compatible server that sends no `prompt_tokens_details`. `cacheCreationTokens` is set for Anthropic only.
 - **Across a tool-use loop** the counts are summed over the provider calls of one `send()`, like the other `usage` fields.
+- **What was checked.** The Anthropic counts were compared with the API's raw `usage` on 2026-12-06 (cache write, cache read, streaming and not). The OpenAI and Google columns follow those providers' documentation and were not run against their APIs.
+
+> **Breaking change in 0.6.0 (Anthropic only).** Up to 0.5.0 `promptTokens` was `input_tokens` alone, and `totalTokens` left the cache tokens out. A request that read 7,436 tokens from the cache reported `{ promptTokens: 42, totalTokens: 66, cacheReadTokens: 7436 }`; it now reports `{ promptTokens: 7478, totalTokens: 7502, cacheReadTokens: 7436 }`. Code that built the whole input as `promptTokens + cacheReadTokens + cacheCreationTokens` now counts the cached part twice: use `promptTokens`. For OpenAI, Azure and Google the three counts are unchanged, and `cacheReadTokens` is new.
 
 ### Azure OpenAI
 
@@ -1740,7 +1745,7 @@ The Messages API reports `input_tokens` as the **uncached remainder** of the inp
 - Role translation: `assistant` → `model` on request; Gemini's `model` role is parsed back to `assistant` on response
 - System: extracted from messages and placed in top-level `systemInstruction.parts[].text`
 - Streaming: SSE with `data: {...}` JSON chunks; terminal chunk carries `candidates[0].finishReason` (e.g. `STOP`, `MAX_TOKENS`, `SAFETY`) and is signalled as `done`
-- Usage: `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `totalTokenCount`
+- Usage: `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `totalTokenCount`; `cachedContentTokenCount` is reported as `usage.cacheReadTokens`
 - Multimodal: text + image input supported (see [Multimodal](#multimodal)). Images **must be `data:` URLs** — Gemini's `inlineData` takes inline base64 bytes, and http(s) URLs are not accepted by the API. Providing an http URL raises a synchronous error at `buildRequest` time with guidance to fetch+encode client-side. Audio/video parts are not yet exposed through `AiMessage`.
 - Tool calling: the provider preserves a server-supplied `functionCall.id` verbatim (Vertex AI / newer API versions use this to disambiguate parallel same-name calls) and echoes it back in `functionResponse.id`. When no id is present (public v1beta API), a synthetic `gemini:<name>:<counter>` id is used internally for in-memory correlation and never serialized to the wire.
 - Vertex AI (OAuth, region-specific endpoints) is out of scope for a dedicated provider; point `base-url` at a proxy if you need it.
