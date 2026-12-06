@@ -22,6 +22,8 @@ Static HTML page that uses `data-wcs` declarative bindings to wire `<ai-agent>` 
 
    For a hosted provider, add `api-key="..."` (dev only — visible in the DOM). In production point `base-url` at a backend proxy that injects the key server-side.
 
+   > **Anthropic:** `api.anthropic.com` accepts a request from a page only with the `anthropic-dangerous-direct-browser-access` header. `<ai-agent>` adds it by itself when an `api-key` is set and `base-url` is the official endpoint, as in the row above (or is left out). `@csbc-dev/ai-agent` 0.4.0 and earlier did not send it and end in a CORS error (`Failed to fetch`), so the CDN build needs a later version.
+
    > Pointing `base-url` at the official `https://api.openai.com` makes streaming `usage` drop silently (the `stream_options` heuristic omits it for any explicit base-url). To keep the usage panel populated, either **leave `base-url` unset** (the OpenAI default endpoint is used and usage is included) or add `stream-options="always"` on `<ai-agent>`.
 
 2. Using the CDN default (after publish), serve **this directory**; for the pre-publish local build, serve the **repo root** so `/src/auto/` and `/dist/` resolve (a real `Origin` is needed for CORS-aware fetch):

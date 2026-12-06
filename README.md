@@ -262,6 +262,10 @@ For local prototyping you can put the key directly on the element. It is visible
 </ai-agent>
 ```
 
+**Anthropic needs one more header from a page.** `api.anthropic.com` answers a browser's CORS preflight only when the request carries `anthropic-dangerous-direct-browser-access: true`. The provider adds that header for exactly this shape, so that the request reaches the API with `provider="anthropic"` too. All three conditions must hold: the code runs in a page, an `api-key` is set, and the request goes to the official endpoint (`base-url` unset, or set to `https://api.anthropic.com`). The header is not sent through a proxy (any other `base-url`), without a key, or by `AiCore` on a server.
+
+Versions up to 0.4.0 never sent it. There this shape ends in a CORS block with Anthropic: `send()` resolves `null`, `el.error` is a `TypeError` (`Failed to fetch` in Chromium), and the console shows the CORS message.
+
 ## State Surface vs Command Surface
 
 `<ai-agent>` exposes two different kinds of properties.
@@ -1567,6 +1571,7 @@ The same control is available as `AiRequestOptions.streamOptions` for direct `Ai
 
 - Endpoint: `{base-url}/v1/messages`
 - Auth: `x-api-key: {api-key}`, `anthropic-version: 2023-06-01`
+- Direct access from a page: `anthropic-dangerous-direct-browser-access: true` is added when the code runs in a page (`document` exists), an `api-key` is set and the request goes to the official endpoint (`base-url` unset or `https://api.anthropic.com`) — the [development-only shape](#10-development-only-api-key-on-the-element). `api.anthropic.com` refuses a browser's CORS preflight without it. It is never sent to another `base-url` (a cross-origin proxy would have to allow the header in its own CORS answer), without a key, or by `AiCore` on a server
 - System: extracted from messages and placed in top-level `system` field
 - Streaming: SSE with event types (`content_block_delta`, `message_start`, `message_delta`, `message_stop`)
 - Usage: `input_tokens` from `message_start`, `output_tokens` from `message_delta` — merged by Core

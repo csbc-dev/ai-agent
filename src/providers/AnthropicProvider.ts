@@ -15,10 +15,20 @@ const STRUCTURED_OUTPUT_TOOL = "__wc_bindable_structured_response__";
 
 const DEFAULT_MAX_TOKENS = 4096;
 
+const OFFICIAL_BASE_URL = "https://api.anthropic.com";
+
+/**
+ * True in a page, where `fetch` is subject to CORS. `AiCore` on a server
+ * (Node, Deno, an edge runtime) has no `document`.
+ */
+function isBrowserPage(): boolean {
+  return typeof document !== "undefined";
+}
+
 export class AnthropicProvider implements IAiProvider {
   buildRequest(messages: AiMessage[], options: AiRequestOptions): AiProviderRequest {
     validateRequestOptions(options);
-    const baseUrl = normalizeBaseUrl(options.baseUrl || "https://api.anthropic.com");
+    const baseUrl = normalizeBaseUrl(options.baseUrl || OFFICIAL_BASE_URL);
     const url = `${baseUrl}/v1/messages`;
 
     const headers: Record<string, string> = {
@@ -27,6 +37,21 @@ export class AnthropicProvider implements IAiProvider {
     };
     if (options.apiKey) {
       headers["x-api-key"] = options.apiKey;
+      // The development-only shape: a page holds the key and calls the official
+      // endpoint itself. api.anthropic.com answers a browser's CORS preflight
+      // only when the request carries this header; without it the request never
+      // leaves the browser (`TypeError: Failed to fetch`). All three conditions
+      // are needed, so that the header changes only requests that could not
+      // succeed before:
+      // - a key: without one the request cannot succeed either way;
+      // - the official endpoint: any other base URL is a proxy, and a
+      //   cross-origin proxy's CORS allow-list would have to name this header,
+      //   so sending it could break a setup that works;
+      // - a page: outside a browser CORS does not apply, and a server should
+      //   not claim browser access.
+      if (baseUrl === OFFICIAL_BASE_URL && isBrowserPage()) {
+        headers["anthropic-dangerous-direct-browser-access"] = "true";
+      }
     }
 
     const systemMessages = messages.filter(m => m.role === "system");
