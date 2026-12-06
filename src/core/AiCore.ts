@@ -624,6 +624,18 @@ export class AiCore extends EventTarget {
     const effectiveOptions: AiRequestOptions = maxRoundtrips === 0
       ? { ...options, tools: undefined, toolChoice: undefined }
       : options;
+    // A forced choice (`toolChoice: { name }`) holds for the first request of
+    // this send() only. Repeated once the tool's result is in the history, it
+    // leaves the model no way to answer: it has to call the same tool again on
+    // every round, until `maxToolRoundtrips` aborts the loop and the history is
+    // rolled back (issue #28). From the second request on the choice is left
+    // out, which is the provider's default ("auto"): the model reads the result
+    // and answers, or asks for another tool. "auto" and "none" are not forced
+    // choices and are sent on every request.
+    const followUpOptions: AiRequestOptions =
+      typeof effectiveOptions.toolChoice === "object" && effectiveOptions.toolChoice !== null
+        ? { ...effectiveOptions, toolChoice: undefined }
+        : effectiveOptions;
     const tools = effectiveOptions.tools ?? [];
     const toolsByName = new Map<string, AiTool>(tools.map(t => [t.name, t]));
 
@@ -647,7 +659,12 @@ export class AiCore extends EventTarget {
         this._content = "";
         this._setContent("");
 
-        const turn = await this._fetchTurn(apiMessages, effectiveOptions, abortController);
+        // `roundtrips` is 0 until the first tool-use turn has been answered.
+        const turn = await this._fetchTurn(
+          apiMessages,
+          roundtrips === 0 ? effectiveOptions : followUpOptions,
+          abortController,
+        );
         if (turn === null) {
           // HTTP error (error state set by _fetchTurn) or concurrent abort.
           rollback();

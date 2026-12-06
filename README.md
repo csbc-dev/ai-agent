@@ -501,10 +501,14 @@ interface AiTool {
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `tools` | `AiTool[]` | `undefined` | Tool declarations for this invocation. |
-| `toolChoice` | `"auto" \| "none" \| { name: string }` | provider default | Force the model toward no-tool / any-tool / a specific tool. Some Claude models refuse `{ name }`, see [Anthropic](#anthropic). |
+| `toolChoice` | `"auto" \| "none" \| { name: string }` | provider default | `"auto"` leaves the choice to the model, `"none"` forbids tool calls, `{ name }` forces that tool on the first request (see below). Some Claude models refuse `{ name }`, see [Anthropic](#anthropic). |
 | `maxToolRoundtrips` | `number` | `10` | Upper bound on consecutive tool-use rounds before the loop errors out. `0` disables tool use entirely — `tools` and `toolChoice` are stripped from the provider request, so a compliant model never sees the tool catalog and `send()` returns a plain assistant response in one round. If a non-compliant provider emits `tool_calls` regardless, those are dropped from the stored assistant message and the turn is still treated as terminal (no handler is invoked, no `maxToolRoundtrips exceeded` error). |
 
 `maxToolRoundtrips` exceeded throws an Error which is surfaced via `el.error` (in remote mode too) and rolls back the messages pushed by this `send()` call.
+
+**A forced `toolChoice` holds for the first request only.** `{ name }` makes the model call that tool on the first request of a `send()`. Once the tool's result is in the history, the following requests of the loop carry no `toolChoice` (the provider's default, `"auto"`), so the model reads the result and answers, or asks for another tool. `"auto"` and `"none"` are sent on every request. The forced tool is guaranteed to be called, not to be the only one: a model may ask for other tools in the same turn.
+
+Versions up to 0.4.2 repeated the forced choice on every round. The model then had to call the tool again each time, and `send()` always ended in `maxToolRoundtrips exceeded`.
 
 ### Event surface
 
