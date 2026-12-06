@@ -275,6 +275,7 @@ These properties represent the current inference state and are the main CSBC sur
 | `content` | `string` | Current response text. **Updates on every streaming chunk** (~60fps via rAF batching) |
 | `messages` | `AiMessage[]` | Full conversation history (user + assistant). Updated on send and completion. Stored assistant entries carry a normalized `finishReason` (`"stop" \| "length" \| "tool_use" \| "safety" \| "other"`) — see [Error contract §Safety refusals](#safety-refusals-are-not-errors). |
 | `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }`, summed over the provider calls of one `send()`. With Anthropic it also carries `cacheReadTokens` / `cacheCreationTokens` when the API reports them; those are **not** part of `promptTokens` — see [Usage and the prompt cache](#usage-and-the-prompt-cache). |
+| `finishReason` | `AiFinishReason \| null` | Why the answer of the last completed `send()` ended: `"stop"`, `"length"` (cut off at the token limit — **not an error**, `error` stays `null`), `"safety"`, `"tool_use"` or `"other"`. `null` while a `send()` is running, after an aborted or failed one, and when the provider reported no reason. See [Reading why an answer ended](#reading-why-an-answer-ended). |
 | `loading` | `boolean` | `true` from send to completion or error |
 | `streaming` | `boolean` | `true` from stream start (after HTTP response headers) to stream completion. Stays `false` for the entire call when `no-stream` is set, or when `responseSchema` is used on Anthropic (structured output forces non-streaming there — see [Structured output](#structured-output)). |
 | `error` | `AiHttpError \| Error \| null` | Error info. See [Error contract](#error-contract) for which failure classes surface here vs. via synchronous throw vs. via tool-message payload. |
@@ -664,6 +665,7 @@ In [remote mode](#remote-mode), `abort()` also cancels a `send()` that has not b
 - **`content`** — **left as the partial assistant text accumulated up to the abort point.** It is not cleared. The next `send()` resets it on the first delta of the new turn. If you want abort to clear the visible response immediately, observe the `loading` → `false` transition and wipe the bound view yourself.
 - **`loading` / `streaming`** — both reset to `false`.
 - **`usage`** — kept at whatever the partial stream reported (it is reset to `null` at the start of the next `send()`).
+- **`finishReason`** — `null`. It was reset when the aborted `send()` started, and an aborted `send()` has no answer whose ending it could describe.
 - **`error`** — not set. Aborts are treated as a normal control-flow signal, not a failure. `send()` resolves to `null`.
 
 ### Retry and backoff
@@ -694,6 +696,7 @@ console.log(result);          // Complete response text
 console.log(aiEl.content);    // Same as result
 console.log(aiEl.messages);   // Conversation history
 console.log(aiEl.usage);      // { promptTokens, completionTokens, totalTokens }
+console.log(aiEl.finishReason); // "stop", or "length" when the answer was cut off
 console.log(aiEl.loading);    // false
 console.log(aiEl.streaming);  // false
 ```
@@ -747,6 +750,7 @@ Event delegation is used — works with dynamically added elements.
 | `content` | `string` | Current response (streams in real-time) |
 | `messages` | `AiMessage[]` | Conversation history (read/write) |
 | `usage` | `AiUsage \| null` | Token usage |
+| `finishReason` | `AiFinishReason \| null` | Why the last answer ended (`"length"` = cut off at the token limit) |
 | `loading` | `boolean` | `true` while request is active |
 | `streaming` | `boolean` | `true` while receiving chunks |
 | `error` | `AiHttpError \| Error \| null` | Error info |
@@ -819,6 +823,7 @@ static wcBindable = {
     { name: "content",   event: "ai-agent:content-changed" },
     { name: "messages",  event: "ai-agent:messages-changed" },
     { name: "usage",     event: "ai-agent:usage-changed" },
+    { name: "finishReason", event: "ai-agent:finish-reason-changed" },
     { name: "loading",   event: "ai-agent:loading-changed" },
     { name: "streaming", event: "ai-agent:streaming-changed" },
     { name: "error",     event: "ai-agent:error" },
@@ -1511,6 +1516,7 @@ interface AiAgentCoreValues {   // values of AiCore
   content: string;
   messages: AiMessage[];
   usage: AiUsage | null;
+  finishReason: AiFinishReason | null;   // why the last completed send() ended
   loading: boolean;
   streaming: boolean;
   error: AiHttpError | AiSerializedError | null;
@@ -1702,7 +1708,7 @@ When a model declines to produce a response for policy reasons, the provider ret
 | Anthropic | `stop_reason` = `"refusal"` (Claude 3.5+) or refusal text in the content block |
 | Google (Gemini) | `candidates[0].finishReason` = `"SAFETY"` with `safetyRatings[]` attached |
 
-These **do not populate `el.error`** — the request succeeded. `content` holds the refusal text (or `""` on hard blocks), `messages` gets the refusal as an `{ role: "assistant", content: "...", finishReason: "safety" }` entry, and `send()` resolves normally. Branch the UI off `finishReason` on the stored assistant message:
+These **do not populate `el.error`** — the request succeeded. `content` holds the refusal text (or `""` on hard blocks), `messages` gets the refusal as an `{ role: "assistant", content: "...", finishReason: "safety" }` entry, `el.finishReason` becomes `"safety"`, and `send()` resolves normally. Branch the UI off `el.finishReason` (see [Reading why an answer ended](#reading-why-an-answer-ended)), or off `finishReason` on the stored assistant message:
 
 ```ts
 const last = el.messages.at(-1);
@@ -1720,6 +1726,33 @@ if (last?.role === "assistant" && last.finishReason === "safety") {
 - **Proxy-layer tagging.** Read `candidates[0].finishReason` / `choices[0].finish_reason` server-side; on safety values, respond with `422` + `X-Finish-Reason: safety` so the browser sees an `AiHttpError` instead of a normal assistant turn. Use this when the UI cannot render a refusal in-line and should instead surface the bounce like any other 4xx.
 
 `finishReason` is absent on assistant messages whose turn reported no explicit reason (rare — most providers always set one), and absent on user / system / tool messages. History assigned programmatically via `core.messages = [...]` preserves `finishReason` when present; the validator does not require it.
+
+### Reading why an answer ended
+
+An answer cut off at the token limit is not an error either: `error` stays `null`, `content` holds the text up to the cut, and `send()` resolves with it. The `finishReason` output tells these cases apart without reading `messages`:
+
+```ts
+const text = await el.send();
+if (el.finishReason === "length") {
+  // Cut off at max-tokens. Asking the model to "fix" the incomplete text
+  // would be cut off at the same place: raise max-tokens or shorten the task.
+} else if (el.finishReason === "safety") {
+  showRefusalBanner();
+}
+```
+
+| When | `finishReason` |
+|---|---|
+| Before the first answer | `null` |
+| A `send()` starts | reset to `null` (with `usage`) |
+| A `send()` is running, including the intermediate turns of a tool-use loop | `null` — the `"tool_use"` of an intermediate turn is recorded on its `messages` entry only |
+| A `send()` completes with an answer | that answer's reason, the same value as its `messages` entry; `null` when the provider reported none. Set **before** `loading` turns `false`, so a `loading` listener can read it |
+| A `send()` is aborted or fails (`error` set) | stays `null`: the history is rolled back and nothing was answered |
+| `messages` is assigned | unchanged — it describes the last `send()`, not the history |
+
+It is a declared output (`ai-agent:finish-reason-changed`), so it binds like `usage`, and in [remote mode](#remote-mode) it arrives as its own small update instead of inside the whole history.
+
+> **Remote mode and version skew.** `finishReason` was added to `AiCore.wcBindable` after 0.4.0, so the declaration fingerprint differs between a page and a server that are on different sides of that change. Both combinations keep working, with the development-only fingerprint warning: a newer page against an older server reads `finishReason` as `null` at all times; an older page against a newer server ignores the property (and logs `ignored update for undeclared property "finishReason"` in development). Upgrade both sides together to get the value and silence the warning.
 
 ## Design Notes
 

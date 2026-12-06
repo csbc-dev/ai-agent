@@ -4,7 +4,7 @@ import {
   warnAiPartnerMissing, warnAiClassUnregistered, remoteLogger,
 } from "../debug.js";
 import type {
-  IWcBindable, AiMessage, AiHttpError, AiContentPart, AiTool, AiToolChoice,
+  IWcBindable, AiMessage, AiHttpError, AiContentPart, AiTool, AiToolChoice, AiFinishReason,
 } from "../types.js";
 import { AiCore, inProcessErrorStack } from "../core/AiCore.js";
 import { cloneMessage } from "../core/cloneMessage.js";
@@ -565,6 +565,17 @@ export class Ai extends HTMLElement {
   get usage(): any {
     if (this._isRemote) return this._remoteValues.usage ?? null;
     return this._core?.usage ?? null;
+  }
+
+  /**
+   * Why the answer of the last completed `send()` ended (see
+   * `AiCore.finishReason`). In remote mode it is the server Core's value;
+   * a server that does not declare it (an older package version) leaves it
+   * at `null`.
+   */
+  get finishReason(): AiFinishReason | null {
+    if (this._isRemote) return (this._remoteValues.finishReason as AiFinishReason | null | undefined) ?? null;
+    return this._core?.finishReason ?? null;
   }
 
   get messages(): AiMessage[] {

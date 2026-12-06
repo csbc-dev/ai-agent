@@ -352,6 +352,10 @@ export interface AiAgentCoreValues {
   content: string;
   messages: AiMessage[];
   usage: AiUsage | null;
+  // Why the answer of the last completed send() ended; null while a send()
+  // is running, after an aborted or failed one, and when the provider
+  // reported no reason. Same value as that answer's `messages` entry.
+  finishReason: AiFinishReason | null;
   loading: boolean;
   streaming: boolean;
   // The Core holds JSON-safe data only (see AiSerializedError).
