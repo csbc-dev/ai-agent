@@ -112,6 +112,22 @@ export function errorApiKeyDroppedInRemoteMode(): void {
   );
 }
 
+// Production-visible (console.error) one-time message when `providerOptions`
+// is set on a remote-mode <ai-agent>. The value is not sent: the server-side
+// Core's own `providerOptions` decides what is added to the provider request
+// (it is not a `send` option and not a declared input, so there is no wire
+// path for it). Like a dropped `api-key`, the caller set it expecting an
+// effect, so say that there is none instead of failing silently.
+export function errorProviderOptionsIgnoredInRemoteMode(): void {
+  if (typeof console === "undefined" || typeof console.error !== "function") return;
+
+  console.error(
+    "[@csbc-dev/ai-agent] `providerOptions` is set on a remote-mode <ai-agent>. " +
+    "It is NOT sent to the server: in remote mode the server decides the provider-specific request fields. " +
+    "Set `providerOptions` on the server-side AiCore instead, and remove it from the element."
+  );
+}
+
 // Dev-mode signal for tool-call `arguments` JSON that fails to parse when a
 // provider serializer re-hydrates it on a subsequent turn (Anthropic's
 // `tool_use.input`, Google's `functionCall.args`). Silently falling back to

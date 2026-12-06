@@ -1,14 +1,16 @@
 import { config, getRemoteCoreUrl } from "../config.js";
 import {
-  warnApiKeyInRemoteMode, errorApiKeyDroppedInRemoteMode,
+  warnApiKeyInRemoteMode, errorApiKeyDroppedInRemoteMode, errorProviderOptionsIgnoredInRemoteMode,
   warnAiPartnerMissing, warnAiClassUnregistered, remoteLogger,
 } from "../debug.js";
 import type {
   IWcBindable, AiMessage, AiHttpError, AiContentPart, AiTool, AiToolChoice, AiFinishReason,
+  AiProviderOptions,
 } from "../types.js";
 import { AiCore, inProcessErrorStack } from "../core/AiCore.js";
 import { cloneMessage } from "../core/cloneMessage.js";
 import { validateMessages } from "../core/validateMessages.js";
+import { normalizeProviderOptions } from "../core/providerOptions.js";
 import { narrowError } from "../narrowError.js";
 import { AiMessageElement } from "./AiMessage.js";
 import { registerAutoTrigger, unregisterAutoTrigger } from "../autoTrigger.js";
@@ -104,7 +106,9 @@ export class Ai extends HTMLElement {
     // Declared: what one request asks for. Not declared: where and how the
     // request goes, which stays in markup — `api-key` (development only; a
     // key must not sit in page state), `forward-credentials` (sends the key
-    // to the server), `base-url`, `api-version`, `stream-options`.
+    // to the server), `base-url`, `api-version`, `stream-options` — and
+    // `providerOptions` (script only), which reaches the provider request
+    // itself and is local-mode only: in remote mode it is the server's.
     inputs: [
       ...AiCore.wcBindable.inputs!,
       { name: "prompt" },
@@ -140,6 +144,8 @@ export class Ai extends HTMLElement {
   private _maxToolRoundtrips: number | undefined = undefined;
   private _responseSchema: Record<string, any> | null = null;
   private _responseSchemaName: string | undefined = undefined;
+  private _providerOptions: AiProviderOptions | null = null;
+  private _warnedProviderOptionsIgnored: boolean = false;
   private _errorState: AiHttpError | Error | null = null;
   private _hasLocalError: boolean = false;
   private _lastProviderError: Error | null = null;
@@ -487,6 +493,22 @@ export class Ai extends HTMLElement {
   get responseSchemaName(): string | undefined { return this._responseSchemaName; }
   set responseSchemaName(value: string | undefined) { this._responseSchemaName = value; }
 
+  /**
+   * Provider-specific request fields for local mode, handed to the element's
+   * own Core before each request (see `AiCore.providerOptions` for the shape
+   * and the merge rule). The setter validates and keeps a frozen copy; it
+   * throws on a value the Core would refuse.
+   *
+   * Not sent in remote mode: there the server-side Core's `providerOptions`
+   * applies, and a value set here only logs a one-time `console.error`.
+   * Not declared in `wcBindable`, so a binding system cannot write it; set
+   * it from script.
+   */
+  get providerOptions(): AiProviderOptions | null { return this._providerOptions; }
+  set providerOptions(value: AiProviderOptions | null | undefined) {
+    this._providerOptions = normalizeProviderOptions(value);
+  }
+
   get temperature(): number | undefined {
     const v = this.getAttribute("temperature");
     // Guard against `Number("")` → 0 and `Number("non-numeric")` → NaN
@@ -777,6 +799,12 @@ export class Ai extends HTMLElement {
           this._warnedApiKeyDropped = true;
           errorApiKeyDroppedInRemoteMode();
         }
+        // `providerOptions` has no wire path on purpose (see the comment on
+        // `inputs`): the server-side Core's own value applies. Say so once.
+        if (!this._warnedProviderOptionsIgnored && this._providerOptions !== null) {
+          this._warnedProviderOptionsIgnored = true;
+          errorProviderOptionsIgnoredInRemoteMode();
+        }
         // The arguments must be a strict JsonValue: @wc-bindable/remote >= 0.10
         // rejects the whole invoke (WC_BINDABLE_INVALID_JSON_VALUE, before
         // anything is sent) if any property is `undefined` — it no longer
@@ -838,6 +866,7 @@ export class Ai extends HTMLElement {
     if (!this._core) {
       throw this._errorState ?? new Error("[@csbc-dev/ai-agent] Ai is not initialized yet. Attach the element to the DOM before calling send().");
     }
+    this._core.providerOptions = this._providerOptions;
     return this._core.send(this._prompt, {
       model: this.model,
       stream: this.stream,

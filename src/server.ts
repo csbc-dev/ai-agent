@@ -34,6 +34,7 @@ export type { WithoutThrowInternalsOptions } from "./withoutThrowInternals.js";
 export type {
   IAiProvider,
   AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult,
+  AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError,
   AiAgentCoreValues,
   AiRole, AiFinishReason, AiToolCall, AiTool, AiToolChoice, AiToolCallDelta,

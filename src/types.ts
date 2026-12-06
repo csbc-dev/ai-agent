@@ -270,6 +270,42 @@ export interface AiProviderRequest {
   body: string;
 }
 
+/**
+ * Request fields for one provider that this package has no option for:
+ * `body` holds fields for the JSON request body, `headers` extra HTTP
+ * headers. See `AiProviderOptions`.
+ */
+export interface AiProviderOptionsEntry {
+  body?: Record<string, unknown>;
+  headers?: Record<string, string>;
+}
+
+/**
+ * `AiCore.providerOptions`: provider-specific request fields, keyed by
+ * provider name (`"openai"`, `"anthropic"`, `"azure-openai"`, `"google"`,
+ * or a custom provider's `name`). Only the entry of the provider that builds
+ * the request is used.
+ *
+ * ```ts
+ * core.providerOptions = {
+ *   anthropic: {
+ *     body: { thinking: { type: "adaptive" }, output_config: { effort: "low" } },
+ *     headers: { "anthropic-beta": "…" },
+ *   },
+ * };
+ * ```
+ *
+ * The entry is added underneath the request the provider built: a body field
+ * or header the provider already set is never replaced (nested objects are
+ * merged the same way), so every `send` option keeps its meaning. The
+ * headers that carry the API key are refused; the key goes in `apiKey`.
+ *
+ * This is a property of the Core, deliberately not a `send` option and not
+ * declared in `wcBindable`: in remote mode a client has no way to set it,
+ * and the server decides what is added to the provider request.
+ */
+export type AiProviderOptions = Record<string, AiProviderOptionsEntry>;
+
 export interface AiToolCallDelta {
   // Provider-reported index identifying which tool call in the current
   // assistant turn this delta refers to. Required because multiple tool
@@ -298,6 +334,11 @@ export interface AiStreamChunkResult {
 }
 
 export interface IAiProvider {
+  // The key of this provider's entry in `AiCore.providerOptions`. The
+  // built-in providers are named as the `provider` attribute names them
+  // ("openai", "anthropic", "azure-openai", "google"). A custom provider
+  // without a name gets no provider options.
+  readonly name?: string;
   buildRequest(messages: AiMessage[], options: AiRequestOptions): AiProviderRequest;
   parseResponse(data: any): {
     content: string;

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   warnApiKeyInRemoteMode,
   errorApiKeyDroppedInRemoteMode,
+  errorProviderOptionsIgnoredInRemoteMode,
   warnMalformedToolCall,
   warnStreamParseFailure,
 } from "../src/debug";
@@ -139,6 +140,32 @@ describe("debug", () => {
 
       expect(() => {
         errorApiKeyDroppedInRemoteMode();
+      }).not.toThrow();
+
+      (globalThis as any).console = originalConsole;
+    });
+  });
+
+  describe("errorProviderOptionsIgnoredInRemoteMode", () => {
+    it("productionでも、送られないことをerrorで知らせる", () => {
+      (globalThis as any).process = { env: { NODE_ENV: "production" } };
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+
+      errorProviderOptionsIgnoredInRemoteMode();
+
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const [message] = errorSpy.mock.calls[0];
+      expect(message).toContain("[@csbc-dev/ai-agent]");
+      expect(message).toContain("NOT sent");
+      expect(message).toContain("server-side AiCore");
+    });
+
+    it("console.errorが使えない環境でも何もしない", () => {
+      const originalConsole = globalThis.console;
+      (globalThis as any).console = {};
+
+      expect(() => {
+        errorProviderOptionsIgnoredInRemoteMode();
       }).not.toThrow();
 
       (globalThis as any).console = originalConsole;
