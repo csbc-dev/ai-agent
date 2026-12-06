@@ -3396,6 +3396,59 @@ describe("AiCore", () => {
       expect(body.response_format?.type).toBe("json_schema");
     });
 
+    it("AnthropicではresponseSchemaをoutput_config.formatで送り、ストリーミングのままJSONを受け取る", async () => {
+      const chunks = [
+        'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":25,"output_tokens":1}}}\n\n',
+        'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"title\\":\\"Hi\\","}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"\\"rating\\":5}"}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}\n\n',
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+      ];
+      fetchSpy.mockResolvedValueOnce(createMockStreamResponse(chunks));
+
+      const core = new AiCore();
+      core.provider = "anthropic";
+      const streamingStates: boolean[] = [];
+      core.addEventListener("ai-agent:streaming-changed", (e) => streamingStates.push((e as CustomEvent).detail));
+      const result = await core.send("analyze", { model: "claude-sonnet-5-5", responseSchema: schema });
+
+      expect(JSON.parse(result!)).toEqual({ title: "Hi", rating: 5 });
+      expect(core.finishReason).toBe("stop");
+      expect(core.messages.at(-1)).toMatchObject({ role: "assistant", content: '{"title":"Hi","rating":5}' });
+      // Up to 0.4.2 structured output on Anthropic was forced to non-streaming,
+      // so `streaming` never turned true.
+      expect(streamingStates).toContain(true);
+      expect(core.streaming).toBe(false);
+
+      const [, init] = fetchSpy.mock.calls[0];
+      const body = JSON.parse((init as any).body);
+      expect(body.stream).toBe(true);
+      expect(body.output_config).toEqual({ format: { type: "json_schema", schema } });
+      expect(body).not.toHaveProperty("tools");
+      expect(body).not.toHaveProperty("tool_choice");
+    });
+
+    it("Anthropicがスキーマを拒否した400はerrorに入り、履歴は巻き戻る", async () => {
+      const refusal = JSON.stringify({
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          message: "output_config.format.schema: For 'object' type, 'additionalProperties' must be explicitly set to false",
+        },
+      });
+      fetchSpy.mockResolvedValueOnce(createMockResponse(refusal, { status: 400, ok: false }));
+
+      const core = new AiCore();
+      core.provider = "anthropic";
+      const result = await core.send("analyze", { model: "claude-sonnet-5-5", responseSchema: schema });
+
+      expect(result).toBeNull();
+      expect(core.error).toMatchObject({ status: 400 });
+      expect((core.error as { body: string }).body).toContain("'additionalProperties' must be explicitly set to false");
+      expect(core.messages).toEqual([]);
+    });
+
     it("responseSchemaとtoolsを同時指定するとsendが同期throwする", () => {
       const core = new AiCore();
       core.provider = "openai";

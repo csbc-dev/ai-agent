@@ -202,7 +202,7 @@ Declare tools as JS objects with a `handler` function; `<ai-agent>` / `AiCore` r
 
 ### 8. Structured output (JSON Schema)
 
-Constrain the final assistant response to a JSON object matching a given schema. Providers that support it natively (OpenAI / Azure / Google) translate to their own `response_format` / `responseSchema` field; Anthropic is supported via a synthetic tool-use turn (non-streaming) that yields the same shape.
+Constrain the final assistant response to a JSON object matching a given schema. Each provider gets the schema in its own field: `response_format` (OpenAI / Azure), `responseSchema` (Google), `output_config.format` (Anthropic).
 
 ```html
 <ai-agent id="review" provider="openai" model="gpt-4o" base-url="/api/ai"></ai-agent>
@@ -224,7 +224,7 @@ Constrain the final assistant response to a JSON object matching a given schema.
 </script>
 ```
 
-`responseSchema` is mutually exclusive with `tools` in a single `send()` call (the library throws synchronously if both are set). For Anthropic, `responseSchema` implies non-streaming even if `stream` is true — streaming the synthetic tool-use is not reliable. See [Structured output](#structured-output) for full details.
+`responseSchema` is mutually exclusive with `tools` in a single `send()` call (the library throws synchronously if both are set). The schema goes to the provider unchanged, and each provider accepts a different subset of JSON Schema. Anthropic, for one, answers the schema above with a `400` because of `minimum` / `maximum`; state the range in a `description` there. See [Structured output](#structured-output) for full details.
 
 ### 9. Multimodal input (text + image)
 
@@ -281,7 +281,7 @@ These properties represent the current inference state and are the main CSBC sur
 | `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }`, summed over the provider calls of one `send()`. With Anthropic it also carries `cacheReadTokens` / `cacheCreationTokens` when the API reports them; those are **not** part of `promptTokens` — see [Usage and the prompt cache](#usage-and-the-prompt-cache). |
 | `finishReason` | `AiFinishReason \| null` | Why the answer of the last completed `send()` ended: `"stop"`, `"length"` (cut off at the token limit — **not an error**, `error` stays `null`), `"safety"`, `"tool_use"` or `"other"`. `null` while a `send()` is running, after an aborted or failed one, and when the provider reported no reason. See [Reading why an answer ended](#reading-why-an-answer-ended). |
 | `loading` | `boolean` | `true` from send to completion or error |
-| `streaming` | `boolean` | `true` from stream start (after HTTP response headers) to stream completion. Stays `false` for the entire call when `no-stream` is set, or when `responseSchema` is used on Anthropic (structured output forces non-streaming there — see [Structured output](#structured-output)). |
+| `streaming` | `boolean` | `true` from stream start (after HTTP response headers) to stream completion. Stays `false` for the entire call when `no-stream` is set. |
 | `error` | `AiHttpError \| Error \| null` | Error info. See [Error contract](#error-contract) for which failure classes surface here vs. via synchronous throw vs. via tool-message payload. |
 
 ### Input / command surface
@@ -532,7 +532,7 @@ The unified `AiToolCall` shape preserves the wire JSON string (same as OpenAI's 
 
 ### Why streaming differs between tool use and structured output
 
-Tool-call arguments are accumulated across `input_json_delta` / incremental `tool_calls` deltas and **parsed once** at the end of the turn, so streaming is safe. Structured output's final response is rendered into `content` chunk-by-chunk and the intermediate buffer is **invalid JSON** (`{"rating": 5, "summa...`), which is why the Anthropic emulation forces non-streaming: unwrapping a synthetic `tool_use` from streamed content blocks would produce exactly that mid-flight partial string with no clean completion signal for consumers. OpenAI/Azure/Google preserve streaming for structured output because the provider guarantees the accumulated text is valid JSON by stream end.
+Tool-call arguments are accumulated across `input_json_delta` / incremental `tool_calls` deltas and **parsed once** at the end of the turn, so a consumer never sees a partial argument string. Structured output is the answer itself: it is rendered into `content` chunk-by-chunk, and on every provider the intermediate buffer is **invalid JSON** (`{"rating": 5, "summa...`). Parse it only once the stream has ended (see [Structured output §Constraints](#constraints)).
 
 ### Provider wire formats
 
@@ -559,20 +559,25 @@ Pass a JSON Schema via `AiRequestOptions.responseSchema` (or `el.responseSchema`
 |---|---|
 | OpenAI / Azure | `response_format: { type: "json_schema", json_schema: { name, schema, strict: true } }` |
 | Google (Gemini) | `generationConfig.responseMimeType: "application/json"` + `generationConfig.responseSchema` |
-| Anthropic | Synthetic `tool_use` with `name: "__wc_bindable_structured_response__"` + `tool_choice: { type: "tool", name: ... }`. Response's `tool_use.input` is unwrapped back into a JSON content string before it reaches the caller. **Forces non-streaming** — streaming input_json_delta reliably across stateless chunk parsing is deferred. |
+| Anthropic | `output_config: { format: { type: "json_schema", schema } }`. The JSON comes back as ordinary text blocks (`text_delta` when streaming). `responseSchemaName` is not sent. |
 
 ### Constraints
 
 - **Mutually exclusive with `tools`.** Both set → synchronous throw. Use either structured output *or* tool use in a single turn, not both. (Tool handlers returning schema-shaped objects cover the multi-step case.)
 - **`responseSchema` must be a plain object.** Arrays, strings, or null throw synchronously.
-- **Streaming semantics.** OpenAI/Azure/Google streaming works as usual — text deltas arrive as normal, the accumulated content is valid JSON at stream end. Anthropic forces non-streaming; the response arrives in one non-stream fetch.
+- **Streaming semantics.** Streaming works as usual on every provider — text deltas arrive as normal, the accumulated content is valid JSON at stream end (unless the answer was cut off, see below).
 - **Intermediate `content` during streaming is NOT valid JSON.** Bindings that observe `content` on every delta will see fragments like `{"rating": 5, "summa` and must **not** call `JSON.parse()` until `streaming` transitions back to `false` (or `loading`, whichever you prefer) — only then is the accumulated buffer a complete JSON document. For UI that shows raw JSON streaming in, render as text until done; for UI that shows typed fields, wait for completion before parsing.
 - **No schema validation.** The library does not validate the returned content against `responseSchema`. Providers enforce it on their side; if they return invalid JSON, `JSON.parse()` will throw in your code. Pair with a validator (Zod, Ajv, etc.) if you need defensive parsing.
+- **A cut-off answer is not a JSON document.** When the answer ends at `maxTokens`, the text stops mid-document and `JSON.parse()` throws, while `el.error` stays `null`. `finishReason === "length"` is the signal: read it before parsing.
 - **Cross-provider schema portability is not guaranteed.** Each provider enforces a different subset of JSON Schema:
   - **OpenAI / Azure** always send `strict: true`. In strict mode, every property must appear in `required`, `additionalProperties: false` is mandatory at every level, and features like `$ref`, `oneOf`, `anyOf`, `allOf`, `pattern`, and `format` are either forbidden or ignored. A schema that works without `strict` may return `400` here.
   - **Google (Gemini)** accepts an OpenAPI 3.0 schema subset — `$ref`, `oneOf`, and some numeric/string format validators are not supported.
-  - **Anthropic** passes the schema through as a tool `input_schema`, which is looser (the model, not a validator, enforces shape).
+  - **Anthropic** (`output_config.format`) requires `additionalProperties: false` on every object, and refuses numeric `minimum` / `maximum`, array `maxItems` and an empty schema (`{}`). The answer is a `400` whose message names the keyword. Properties left out of `required`, `enum`, `anyOf`, `$ref` / `$defs`, `pattern` and `format` are accepted. This was checked against the API on 2026-12-06; [Anthropic's structured-outputs page](https://platform.claude.com/docs/en/build-with-claude/structured-outputs) has the current list.
   The same `responseSchema` is not guaranteed to work unchanged across all four providers; validate on the provider you target, and keep schemas conservative if you plan to swap providers at runtime.
+- **Anthropic in versions up to 0.4.2.** Those versions emulated structured output on Anthropic with a synthetic tool and a forced `tool_choice`. Compared with that:
+  - It works on Fable 5.1 / 5.2, Sonnet 5.5 and Opus 5.5, which refuse a forced `tool_choice` with a `400`.
+  - The answer streams. `streaming` turns `true`, and `content` holds partial JSON until the stream ends.
+  - The schema subset is narrower. A schema that relied on the looser tool `input_schema` (no `additionalProperties: false`, `minimum` / `maximum`, …) now gets a `400` and has to be adjusted.
 - **`responseSchemaName` default.** When omitted or explicitly `undefined`, the library falls back to `"response"` for providers that require a name (OpenAI's `json_schema.name`). Passing an empty string is **not** special-cased — OpenAI will reject it.
 
 ## Multimodal
@@ -1579,6 +1584,7 @@ The same control is available as `AiRequestOptions.streamOptions` for direct `Ai
 - Streaming: SSE with event types (`content_block_delta`, `message_start`, `message_delta`, `message_stop`)
 - Usage: `input_tokens` from `message_start`, `output_tokens` from `message_delta` — merged by Core
 - Default `max_tokens`: 4096
+- Structured output: `responseSchema` is sent as `output_config.format` (`json_schema`), see [Structured output](#structured-output). An Anthropic-compatible endpoint behind `base-url` has to implement that field.
 - Prompt caching: set `providerHints.anthropic.cacheControl` on any `AiMessage` to mark a cache breakpoint — the wire representation of that message gets `cache_control: { type: "ephemeral" }` on its last content block (see [Provider hints](#provider-hints) below). Ignored by all other providers.
 
 #### Provider hints
@@ -1782,7 +1788,7 @@ It is a declared output (`ai-agent:finish-reason-changed`), so it binds like `us
 - tool use runs an auto-loop inside `AiCore.send()`: handlers execute in parallel via `Promise.all`, results are appended as `role: "tool"` messages, and the loop re-fetches until the model stops requesting tools or `maxToolRoundtrips` (default 10) is hit
 - handler errors and unknown tool names are captured into the tool message payload so the model can recover, instead of rejecting `send()` — only `maxToolRoundtrips` exhaustion and abort surface as terminal errors
 - `registerTool(name, handler)` provides a process-wide registry that `AiCore` consults when `tool.handler` is absent — this is how remote mode resolves handlers after the Shell strips functions from the wire payload
-- `responseSchema` constrains the final response to a JSON object: OpenAI/Azure/Google translate to their native schema fields; Anthropic is emulated via a synthetic forced `tool_use` and unwrapped back into a JSON content string. Forcing non-streaming on Anthropic is intentional — streaming input_json_delta deltas reliably across stateless chunk parsing is out of scope for v1. Mutually exclusive with `tools`.
+- `responseSchema` constrains the final response to a JSON object: each provider gets the schema unchanged in its own field (OpenAI/Azure `response_format`, Google `responseSchema`, Anthropic `output_config.format`), and the JSON comes back as the answer text, streaming included. Mutually exclusive with `tools`.
 - `<ai-message kind="user|assistant">` children seed the initial `messages` history at `connectedCallback` for few-shot templates; `kind="system"` children continue to flow through `_collectSystem()` into `options.system` on each send. Seeding is skipped when `messages` was set programmatically before connect or in remote mode (server-owned state). The attribute is `kind`, not `role` (which collides with the W3C `HTMLElement.role` ARIA reflection).
 - multimodal input widens `AiMessage.content` from `string` to `string | AiContentPart[]`; only `user` messages carry mixed parts on the wire (assistant/system/tool with array content are flattened to concatenated text). Google (Gemini) accepts only `data:` URLs for images — http(s) URLs throw at `buildRequest` with a clear message, rather than letting the API return a cryptic 400.
 - stored assistant messages carry a normalized `finishReason` (`"stop" | "length" | "tool_use" | "safety" | "other"`) — providers map their native `finish_reason` / `stop_reason` / `finishReason` vocabularies into this union; unknown values collapse to `"other"` so the field stays forward-compatible. Safety refusals reach the consumer through this field, not through `el.error` (see [Error contract §Safety refusals](#safety-refusals-are-not-errors))

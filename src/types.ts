@@ -232,10 +232,10 @@ export interface AiRequestOptions {
   // requesting tools indefinitely.
   maxToolRoundtrips?: number;
   // JSON Schema constraining the final assistant response to a structured
-  // object. Providers that support it natively (OpenAI/Azure/Google) set
-  // response_format / responseSchema; Anthropic is supported via a synthetic
-  // tool-use turn. Mutually exclusive with `tools`. The returned content is
-  // the JSON-stringified object; the consumer calls JSON.parse themselves.
+  // object. Each provider sets its own field (OpenAI/Azure `response_format`,
+  // Google `responseSchema`, Anthropic `output_config.format`) and receives
+  // the schema unchanged. Mutually exclusive with `tools`. The returned
+  // content is the JSON text; the consumer calls JSON.parse themselves.
   responseSchema?: Record<string, any>;
   // Optional name tag forwarded to providers that accept it (OpenAI's
   // json_schema.name). Defaults to "response".
