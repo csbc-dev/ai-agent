@@ -35,6 +35,14 @@ function defineOrVerify(tag: string, ctor: CustomElementConstructor, label: stri
 }
 
 export function registerComponents(): void {
-  defineOrVerify(config.tagNames.ai, Ai, "Ai");
+  // <ai-message> first. `customElements.define` upgrades the elements already
+  // in the document before it returns, so an <ai-agent> written in the page's
+  // markup runs its connectedCallback inside the define call below. That
+  // callback checks that the partner element is registered
+  // (`Ai._verifyRegistration`); defined in the other order, every page that
+  // calls bootstrapAi() after its markup is parsed (a module script, a script
+  // at the end of <body>) got the "partner element is not registered" warning
+  // although both elements end up registered.
   defineOrVerify(config.tagNames.aiMessage, AiMessageElement, "AiMessageElement");
+  defineOrVerify(config.tagNames.ai, Ai, "Ai");
 }
