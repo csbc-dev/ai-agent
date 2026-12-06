@@ -133,6 +133,10 @@ Add `no-stream` to disable streaming and receive the complete response at once:
 
 Anthropic's system message format is handled automatically — the provider extracts system messages and places them in the top-level `system` field.
 
+**The proxy must not pass the browser's `Origin` header on to Anthropic.** Anthropic treats a request that carries `Origin` as a browser request and answers `401` (`CORS requests must set 'anthropic-dangerous-direct-browser-access' header`), even though the proxy added a valid key. A proxy that copies the incoming headers upstream runs into this. Build the upstream headers in the proxy (`content-type`, `anthropic-version`, `x-api-key`), or drop `Origin`.
+
+Newer Claude models also refuse some request options (`temperature`, `toolChoice: { name }`). See [Provider Details → Anthropic](#anthropic).
+
 ### 4. Local model via Ollama
 
 ```html
@@ -298,7 +302,7 @@ These properties control inference execution:
 | `prompt` | `string \| AiContentPart[]` | User input — string for text, array for multimodal (text + image). JS property. See [Multimodal](#multimodal). |
 | `trigger` | `boolean` | One-way send trigger |
 | `no-stream` | `boolean` | Disable streaming |
-| `temperature` | `number` | Generation temperature |
+| `temperature` | `number` | Generation temperature. Newer Claude models refuse it, see [Anthropic](#anthropic). |
 | `max-tokens` | `number` | Maximum output tokens |
 | `api-version` | `string` | Azure OpenAI API version (default `2024-02-01`) |
 | `tools` | `AiTool[] \| null` | Tool declarations for the next `send()`. JS property only (handlers are functions). See [Tool use](#tool-use). |
@@ -497,7 +501,7 @@ interface AiTool {
 | Option | Type | Default | Description |
 |---|---|---|---|
 | `tools` | `AiTool[]` | `undefined` | Tool declarations for this invocation. |
-| `toolChoice` | `"auto" \| "none" \| { name: string }` | provider default | Force the model toward no-tool / any-tool / a specific tool. |
+| `toolChoice` | `"auto" \| "none" \| { name: string }` | provider default | Force the model toward no-tool / any-tool / a specific tool. Some Claude models refuse `{ name }`, see [Anthropic](#anthropic). |
 | `maxToolRoundtrips` | `number` | `10` | Upper bound on consecutive tool-use rounds before the loop errors out. `0` disables tool use entirely — `tools` and `toolChoice` are stripped from the provider request, so a compliant model never sees the tool catalog and `send()` returns a plain assistant response in one round. If a non-compliant provider emits `tool_calls` regardless, those are dropped from the stored assistant message and the turn is still treated as terminal (no handler is invoked, no `maxToolRoundtrips exceeded` error). |
 
 `maxToolRoundtrips` exceeded throws an Error which is surfaced via `el.error` (in remote mode too) and rolls back the messages pushed by this `send()` call.
@@ -750,7 +754,7 @@ Event delegation is used — works with dynamically added elements.
 | `api-key` | `string` | — | API key (development only) |
 | `system` | `string` | — | System message (shortcut) |
 | `no-stream` | `boolean` | `false` | Disable streaming |
-| `temperature` | `number` | — | Generation temperature |
+| `temperature` | `number` | — | Generation temperature. Newer Claude models refuse it, see [Anthropic](#anthropic). |
 | `max-tokens` | `number` | — | Maximum output tokens |
 | `api-version` | `string` | `2024-02-01` | Azure OpenAI API version |
 
@@ -1580,6 +1584,10 @@ The same control is available as `AiRequestOptions.streamOptions` for direct `Ai
 - Endpoint: `{base-url}/v1/messages`
 - Auth: `x-api-key: {api-key}`, `anthropic-version: 2023-06-01`
 - Direct access from a page: `anthropic-dangerous-direct-browser-access: true` is added when the code runs in a page (`document` exists), an `api-key` is set and the request goes to the official endpoint (`base-url` unset or `https://api.anthropic.com`) — the [development-only shape](#10-development-only-api-key-on-the-element). `api.anthropic.com` refuses a browser's CORS preflight without it. It is never sent to another `base-url` (a cross-origin proxy would have to allow the header in its own CORS answer), without a key, or by `AiCore` on a server
+- Behind a proxy: do not forward the browser's `Origin` header. Anthropic answers a request that carries `Origin` without `anthropic-dangerous-direct-browser-access` with `401` (`CORS requests must set 'anthropic-dangerous-direct-browser-access' header`), even when the proxy added a valid key. `Referer`, `Sec-Fetch-Mode` and `Sec-Fetch-Site` do not trigger it. Build the upstream headers in the proxy instead of copying the incoming ones.
+- Options some models refuse. The library sends what you set, and the API's `400` lands in `el.error`. Checked against the API on 2026-12-06:
+  - `temperature`: Opus 4.7 / 4.8 / 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5 and Fable 5 / 5.1 / 5.2 accept only `1`. Any other value is a `400` (`` `temperature` is deprecated for this model. ``). Leave the attribute off for those models.
+  - `toolChoice: { name }`: Fable 5.1 / 5.2, Sonnet 5.5 and Opus 5.5 refuse a forced tool choice with a `400` (`tool_choice: type "tool" and "any" are not supported for this model.`). `"auto"` and `"none"` work. To steer the model toward a tool, say so in the prompt.
 - System: extracted from messages and placed in top-level `system` field
 - Streaming: SSE with event types (`content_block_delta`, `message_start`, `message_delta`, `message_stop`)
 - Usage: `input_tokens` from `message_start`, `output_tokens` from `message_delta` — merged by Core
