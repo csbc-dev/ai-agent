@@ -769,7 +769,7 @@ Declarative prompt content. Two use cases in a single element:
 
 | `kind` | Behavior |
 |---|---|
-| `system` (default) | Becomes `options.system` for every `send()`. If the `system` attribute is set on `<ai-agent>`, that attribute wins and this element is ignored. Only the first such child is used. |
+| `system` (default) | Becomes `options.system` for every `send()`. If the `system` attribute is set on `<ai-agent>`, that attribute wins and this element is ignored. Only the first such child is used. In [remote mode](#remote-mode) the text is sent from the page to the server with every `send()`; when the server pins the system prompt, leave this element out — see [Pinning the system prompt server-side](#pinning-the-system-prompt-server-side). |
 | `user` / `assistant` | Seeded into `messages` at `connectedCallback` time as a **few-shot template**. All such children are collected in document order. Seeding is skipped if `messages` was set programmatically before connect, or in remote mode (the server owns conversation state). |
 
 > **Why `kind`, not `role`?** The W3C `HTMLElement.role` ARIA reflection collides with custom values like `"system"` / `"user"`, which are not valid ARIA roles and would pollute the accessibility tree. `<ai-message>` therefore uses `kind`; a bare `role` attribute is ignored (an `<ai-message>` with only `role="user"` resolves to the `"system"` default).
@@ -1265,7 +1265,53 @@ class ServerAiCore extends AiCore {
 // wss.on("connection", ws => { const core = new ServerAiCore(); ... })
 ```
 
-Also consider pinning `model` / `provider` / `maxTokens` server-side when the browser value is not trusted — the client can set any value it wants, and the server is the last line of defense for cost and quota controls.
+Also consider pinning `model` / `provider` / `maxTokens` server-side when the browser value is not trusted — the client can set any value it wants, and the server is the last line of defense for cost and quota controls. The same holds for `system`, which decides what the model is told to do — see the next section.
+
+#### Pinning the system prompt server-side
+
+In remote mode the system prompt is one of the `send` arguments. The Shell collects it from the `system` attribute, or from the first `<ai-message kind="system">` child, and sends it with **every** `send()`. Two things follow:
+
+- **It is a value the page chooses.** A server that passes `options.system` through lets whoever controls the page rewrite the model's instructions.
+- **It is uploaded each time.** A long prompt kept in the page goes up again, in full, with every send.
+
+To pin it, replace it in the same `send` override that injects the key:
+
+```ts
+const SYSTEM_PROMPT = "You are the shop's assistant. Answer only about orders.";
+
+class ServerAiCore extends AiCore {
+  override async send(prompt: string | AiContentPart[], options: AiRequestOptions): Promise<string | null> {
+    return super.send(prompt, {
+      ...options,
+      apiKey: process.env.ANTHROPIC_API_KEY!,
+      system: SYSTEM_PROMPT, // what the page sent as `system` is not used
+    });
+  }
+}
+```
+
+With the prompt pinned on the server, leave the `system` attribute and `<ai-message kind="system">` out of the page. The Shell then sends `system: ""`, and the override replaces it.
+
+**The history is a second way in.** `messages` is a declared input, so the client can set it, and a `role: "system"` entry in the history reaches the provider as a system instruction next to the pinned prompt. When the page is not trusted, refuse such entries in the server Core as well:
+
+```ts
+class ServerAiCore extends AiCore {
+  // ... send() as above
+
+  // An accessor is overridden as a pair: a `set` alone would hide the inherited `get`.
+  override get messages(): AiMessage[] {
+    return super.messages;
+  }
+  override set messages(value: AiMessage[]) {
+    if (Array.isArray(value) && value.some(m => m?.role === "system")) {
+      throw new Error("system messages are not accepted from the client");
+    }
+    super.messages = value;
+  }
+}
+```
+
+`RemoteShellProxy` answers the refused `set` with a `throw`, which `<ai-agent>` reports as `el.error`. The server's history is left as it was.
 
 #### Registering tool handlers server-side
 
