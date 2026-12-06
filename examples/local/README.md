@@ -37,6 +37,8 @@ The easiest zero-key setup is a local model server such as [Ollama](https://olla
 
 > **Usage panel + official OpenAI:** for the official OpenAI endpoint, leave `VITE_AI_BASE_URL` empty. Any explicit `base-url` makes the `stream_options` heuristic omit `include_usage`, so streamed `usage` is dropped and the panel stays blank. (To force it on against a transparent proxy, add `stream-options="always"` on `<ai-agent>` — not wired through env in these examples.)
 
+> **Anthropic:** set `VITE_AI_PROVIDER=anthropic` and `VITE_AI_API_KEY` (dev only), and either leave `VITE_AI_BASE_URL` empty or set it to `https://api.anthropic.com`. `api.anthropic.com` accepts a request from a page only with the `anthropic-dangerous-direct-browser-access` header. `<ai-agent>` adds it by itself when a key is set and the request goes to that official endpoint; it is not added for any other base URL (a proxy).
+
 To keep the provider API key off the client entirely, use the [`remote/`](../remote/) examples instead.
 
 ## Port assignments
