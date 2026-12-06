@@ -274,7 +274,7 @@ These properties represent the current inference state and are the main CSBC sur
 |----------|------|-------------|
 | `content` | `string` | Current response text. **Updates on every streaming chunk** (~60fps via rAF batching) |
 | `messages` | `AiMessage[]` | Full conversation history (user + assistant). Updated on send and completion. Stored assistant entries carry a normalized `finishReason` (`"stop" \| "length" \| "tool_use" \| "safety" \| "other"`) — see [Error contract §Safety refusals](#safety-refusals-are-not-errors). |
-| `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }` |
+| `usage` | `AiUsage \| null` | Token usage `{ promptTokens, completionTokens, totalTokens }`, summed over the provider calls of one `send()`. With Anthropic it also carries `cacheReadTokens` / `cacheCreationTokens` when the API reports them; those are **not** part of `promptTokens` — see [Usage and the prompt cache](#usage-and-the-prompt-cache). |
 | `loading` | `boolean` | `true` from send to completion or error |
 | `streaming` | `boolean` | `true` from stream start (after HTTP response headers) to stream completion. Stays `false` for the entire call when `no-stream` is set, or when `responseSchema` is used on Anthropic (structured output forces non-streaming there — see [Structured output](#structured-output)). |
 | `error` | `AiHttpError \| Error \| null` | Error info. See [Error contract](#error-contract) for which failure classes surface here vs. via synchronous throw vs. via tool-message payload. |
@@ -1486,6 +1486,11 @@ interface AiUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  // Prompt-cache counts. Present only when the provider reports them
+  // (Anthropic); absent otherwise. On Anthropic they are not included in
+  // promptTokens / totalTokens — see "Usage and the prompt cache".
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
 }
 
 interface AiHttpError {
@@ -1593,7 +1598,24 @@ Mechanics:
 - **No client-side eligibility check.** Whether the cached prefix actually exceeds Anthropic's token minimum (currently ~1024 input tokens, subject to change) is a runtime property the library does not inspect; the provider silently skips cache reuse when the prefix is too short.
 - **Cross-provider safety.** Other providers ignore `providerHints.anthropic` entirely — `OpenAiProvider`, `AzureOpenAiProvider`, and `GoogleProvider` never read the namespace, so the same `AiMessage` history can flow to any provider without conditional shaping in the consumer.
 
-The hint is intentionally permissive (no schema validation) so that new `cache_control` variants or other Anthropic-specific fields can be added at the call site without waiting for a library release — the tradeoff is that typos become silent no-ops. If caching appears ineffective, inspect the outgoing request body to verify the `cache_control` field landed where intended.
+The hint is intentionally permissive (no schema validation) so that new `cache_control` variants or other Anthropic-specific fields can be added at the call site without waiting for a library release — the tradeoff is that typos become silent no-ops. If caching appears ineffective, check `usage.cacheReadTokens` (below), then inspect the outgoing request body to verify the `cache_control` field landed where intended.
+
+#### Usage and the prompt cache
+
+The Messages API reports `input_tokens` as the **uncached remainder** of the input. Tokens read from the prompt cache and tokens written to it are reported next to it, not inside it. `usage` keeps that split:
+
+| `AiUsage` field | Anthropic field | Meaning |
+|---|---|---|
+| `promptTokens` | `input_tokens` | Input tokens that were neither read from the cache nor written to it |
+| `cacheReadTokens` | `cache_read_input_tokens` | Input tokens served from the cache |
+| `cacheCreationTokens` | `cache_creation_input_tokens` | Input tokens written to the cache |
+| `completionTokens` | `output_tokens` | Output tokens |
+| `totalTokens` | — | `promptTokens + completionTokens` (cache tokens are not included) |
+
+- **The whole input of a call is `promptTokens + cacheReadTokens + cacheCreationTokens`.** With caching in effect, `promptTokens` alone can be two orders of magnitude smaller than what the model read. Use the sum when you show the input size or estimate cost (cache reads and writes are priced differently from plain input).
+- **A cache hit shows up as `cacheReadTokens > 0`.** A reported `0` is kept, so `cacheReadTokens: 0` on every request is the sign that the prefix is not being reused.
+- **The two fields are optional.** They are present when the API reports them and absent otherwise, for example behind a proxy that strips them. The other providers never set them; their `promptTokens` is whatever each provider reports as its prompt count.
+- **Across a tool-use loop** the counts are summed over the provider calls of one `send()`, like the other `usage` fields.
 
 ### Azure OpenAI
 

@@ -204,6 +204,17 @@ export interface AiUsage {
   promptTokens: number;
   completionTokens: number;
   totalTokens: number;
+  // Prompt-cache accounting. Present only when the provider reports it —
+  // today that is Anthropic; the keys are absent (not `undefined`, not 0)
+  // otherwise. A reported 0 is kept: it says "caching was looked at and
+  // nothing was read / written", which is how a cache miss shows up.
+  //
+  // On Anthropic these tokens are NOT part of `promptTokens` /
+  // `totalTokens`: the Messages API reports `input_tokens` as the uncached
+  // remainder, so the whole input of a call is
+  // `promptTokens + cacheReadTokens + cacheCreationTokens`.
+  cacheReadTokens?: number;
+  cacheCreationTokens?: number;
 }
 
 export interface AiRequestOptions {

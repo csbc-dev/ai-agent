@@ -312,7 +312,35 @@ export class AnthropicProvider implements IAiProvider {
   private _parseUsage(usage: any): AiUsage {
     const promptTokens = Number(usage.input_tokens) || 0;
     const completionTokens = Number(usage.output_tokens) || 0;
-    return { promptTokens, completionTokens, totalTokens: promptTokens + completionTokens };
+    return {
+      promptTokens,
+      completionTokens,
+      totalTokens: promptTokens + completionTokens,
+      ...this._parseCacheUsage(usage),
+    };
+  }
+
+  /**
+   * Prompt-cache token counts from an Anthropic `usage` object.
+   *
+   * `input_tokens` is the uncached remainder only: tokens read from the cache
+   * (`cache_read_input_tokens`) and tokens written to it
+   * (`cache_creation_input_tokens`) are reported next to it, not inside it.
+   * They are surfaced as their own `AiUsage` fields and left out of
+   * `promptTokens`, whose meaning is unchanged.
+   *
+   * A key is returned only for a count the API actually reported (a
+   * non-negative finite number, 0 included). An absent or malformed field
+   * yields no key at all — never `undefined`, which `@wc-bindable/remote`
+   * would refuse to put on the wire.
+   */
+  private _parseCacheUsage(usage: any): Pick<AiUsage, "cacheReadTokens" | "cacheCreationTokens"> {
+    const result: Pick<AiUsage, "cacheReadTokens" | "cacheCreationTokens"> = {};
+    const read = usage?.cache_read_input_tokens;
+    if (typeof read === "number" && Number.isFinite(read) && read >= 0) result.cacheReadTokens = read;
+    const creation = usage?.cache_creation_input_tokens;
+    if (typeof creation === "number" && Number.isFinite(creation) && creation >= 0) result.cacheCreationTokens = creation;
+    return result;
   }
 
   parseStreamChunk(event: string | undefined, data: string): AiStreamChunkResult | null {
@@ -365,8 +393,14 @@ export class AnthropicProvider implements IAiProvider {
         // (structured output forces non-streaming upstream).
         const finishReason = this._normalizeFinishReason(parsed.delta?.stop_reason);
         const outputTokens = parsed.usage?.output_tokens;
+        // The counts in `message_delta.usage` are cumulative. Cache counts
+        // normally arrive with `message_start`; when this event repeats
+        // them, the later value replaces the earlier one in AiCore's merge.
         const usage = parsed.usage
-          ? { completionTokens: outputTokens != null ? Number(outputTokens) : undefined }
+          ? {
+            completionTokens: outputTokens != null ? Number(outputTokens) : undefined,
+            ...this._parseCacheUsage(parsed.usage),
+          }
           : undefined;
         if (!finishReason && !usage) return null;
         return {
