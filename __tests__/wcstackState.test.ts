@@ -105,7 +105,7 @@ describe("Ai.wcBindable の inputs", () => {
       "maxToolRoundtrips", "responseSchema", "responseSchemaName"]) {
       expect(declared).toContain(name);
     }
-    for (const name of ["apiKey", "forwardCredentials", "baseUrl", "apiVersion", "streamOptions"]) {
+    for (const name of ["apiKey", "forwardCredentials", "baseUrl", "apiVersion", "streamOptions", "providerOptions"]) {
       expect(declared).not.toContain(name);
     }
   });

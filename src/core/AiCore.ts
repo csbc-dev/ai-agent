@@ -3,6 +3,7 @@ import { warnMalformedToolCall } from "../debug.js";
 import {
   IWcBindable, IAiProvider, AiMessage, AiUsage, AiRequestOptions, AiTool, AiToolCall,
   AiContentPart, AiFinishReason, AiHttpError, AiSerializedError,
+  AiProviderOptions, AiProviderRequest,
 } from "../types.js";
 import { assertKnownContentParts } from "../providers/contentHelpers.js";
 import { SseParser } from "../streaming/SseParser.js";
@@ -14,6 +15,7 @@ import { getRegisteredTool, AiToolHandler } from "../toolRegistry.js";
 import { narrowError, UNSTRINGIFIABLE_THROWN_VALUE } from "../narrowError.js";
 import { cloneMessage } from "./cloneMessage.js";
 import { validateMessages } from "./validateMessages.js";
+import { normalizeProviderOptions, applyProviderOptions } from "./providerOptions.js";
 
 /**
  * Normalize the HTTP `Retry-After` header to seconds.
@@ -274,6 +276,8 @@ export class AiCore extends EventTarget {
    */
   private _errorSource: Error | null = null;
   private _provider: IAiProvider | null = null;
+  /** Normalized (validated, frozen) copy; see `providerOptions`. */
+  private _providerOptions: AiProviderOptions | null = null;
   private _abortController: AbortController | null = null;
   private _flushScheduled: boolean = false;
   // Holds either a requestAnimationFrame handle or a setTimeout handle from the
@@ -386,6 +390,59 @@ export class AiCore extends EventTarget {
     } else {
       this._provider = value;
     }
+  }
+
+  /**
+   * Provider-specific request fields that this package has no option for
+   * (Anthropic `thinking` / `output_config.effort`, an `anthropic-beta`
+   * header, OpenAI `reasoning_effort`, a header a gateway asks for, …),
+   * keyed by provider name:
+   *
+   * ```ts
+   * core.providerOptions = {
+   *   anthropic: { body: { output_config: { effort: "low" } } },
+   *   openai: { body: { reasoning_effort: "low" } },
+   * };
+   * ```
+   *
+   * Only the entry named like the current provider (`provider.name`) is
+   * used, on every provider request of a `send()` (each round of a tool
+   * loop). It is added underneath the request the provider built: a body
+   * field or header the provider set is never replaced, nested objects are
+   * merged the same way (`output_config.effort` next to the
+   * `output_config.format` of a `responseSchema`). So it adds; it cannot
+   * change `model`, `messages`, `max_tokens`, the tools, the key or
+   * anything else derived from the `send` options, and it does not pin a
+   * value either: a field that has an option (`temperature`, `system`, …)
+   * is decided by that option whenever the caller passes it.
+   *
+   * The setter validates the value and keeps a frozen copy (`null` /
+   * `undefined` clear it); it throws on a value that is not JSON data, on
+   * an unknown key inside an entry and on a header that carries the API key
+   * (`Authorization`, `x-api-key`, `api-key`, `x-goog-api-key` — the key
+   * goes in the `apiKey` option).
+   *
+   * Deliberately NOT a `send` option and NOT declared in `wcBindable`, like
+   * `originalError`. `send` options arrive from the client in remote mode,
+   * and what is declared can be `set` by it; this can be neither, so a page
+   * has no path to the provider request beyond the options. The server sets
+   * it on the Core it creates. A header set here still goes to whatever
+   * `baseUrl` the request names, so a server that puts a secret in one must
+   * pin `baseUrl`, as it must when it injects the key.
+   */
+  get providerOptions(): AiProviderOptions | null { return this._providerOptions; }
+
+  set providerOptions(value: AiProviderOptions | null | undefined) {
+    this._providerOptions = normalizeProviderOptions(value);
+  }
+
+  /** The provider's request with the current provider's `providerOptions` entry added. */
+  private _withProviderOptions(request: AiProviderRequest): AiProviderRequest {
+    const all = this._providerOptions;
+    const name = this._provider!.name;
+    if (all === null || typeof name !== "string") return request;
+    if (!Object.prototype.hasOwnProperty.call(all, name)) return request;
+    return applyProviderOptions(request, all[name], name);
   }
 
   // --- State setters (dispatch events) ---
@@ -839,7 +896,7 @@ export class AiCore extends EventTarget {
     const { signal } = abortController;
     const isCurrent = () => this._abortController === abortController;
 
-    const request = this._provider!.buildRequest(apiMessages, options);
+    const request = this._withProviderOptions(this._provider!.buildRequest(apiMessages, options));
     const response = await globalThis.fetch(request.url, {
       method: "POST",
       headers: request.headers,

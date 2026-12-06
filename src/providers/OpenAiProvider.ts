@@ -7,6 +7,9 @@ import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptio
 import { flattenContentToText } from "./contentHelpers.js";
 
 export class OpenAiProvider implements IAiProvider {
+  // Typed as `string`: AzureOpenAiProvider overrides it.
+  readonly name: string = "openai";
+
   buildRequest(messages: AiMessage[], options: AiRequestOptions): AiProviderRequest {
     validateRequestOptions(options);
     const baseUrl = normalizeBaseUrl(options.baseUrl || "https://api.openai.com");

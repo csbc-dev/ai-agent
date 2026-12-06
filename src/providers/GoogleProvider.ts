@@ -12,6 +12,8 @@ import { flattenContentToText, parseDataUrl } from "./contentHelpers.js";
 const GEMINI_ID_PREFIX = "gemini:";
 
 export class GoogleProvider implements IAiProvider {
+  readonly name = "google";
+
   // Monotonic counter for synthetic tool-call ids AND stream accumulator
   // indices. Instance-scoped and never reset, so a single GoogleProvider
   // reused across many turns will see the index advance unboundedly. This

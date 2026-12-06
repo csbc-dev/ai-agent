@@ -19,6 +19,8 @@ function isBrowserPage(): boolean {
 }
 
 export class AnthropicProvider implements IAiProvider {
+  readonly name = "anthropic";
+
   buildRequest(messages: AiMessage[], options: AiRequestOptions): AiProviderRequest {
     validateRequestOptions(options);
     const baseUrl = normalizeBaseUrl(options.baseUrl || OFFICIAL_BASE_URL);

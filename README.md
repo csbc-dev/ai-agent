@@ -310,8 +310,9 @@ These properties control inference execution:
 | `maxToolRoundtrips` | `number` | Upper bound on consecutive tool-use rounds (default 10). JS property only. |
 | `responseSchema` | `Record<string, any> \| null` | JSON Schema for structured output. JS property only. Mutually exclusive with `tools`. See [Structured output](#structured-output). |
 | `responseSchemaName` | `string` | Name tag forwarded to providers that accept it (default `"response"`). JS property only. |
+| `providerOptions` | `AiProviderOptions \| null` | Request fields of one provider that have no option here (Anthropic `thinking`, a beta header, …). JS property only, local mode only. See [Provider-specific request fields](#provider-specific-request-fields-provideroptions). |
 
-**Which of these a binding system can set.** `Ai.wcBindable.inputs` declares what one request asks for: `provider`, `messages`, `prompt`, `trigger`, `model`, `system`, `stream`, `temperature`, `maxTokens`, `tools`, `toolChoice`, `maxToolRoundtrips`, `responseSchema` and `responseSchemaName`. `trigger` is also a property, so a store sees it fall back to `false`. Where and how the request goes stays in markup and is not declared: `api-key` (development only; a key must not sit in page state), `forward-credentials`, `base-url`, `api-version` and `stream-options`. Binding systems that check the declaration refuse an undeclared member: `@wcstack/state` 1.21 and later fails the whole `<wcs-state>` on one (`[wcs/tag-member-unknown]`), and never writes a member declared only as a property. Set those from script, or as attributes.
+**Which of these a binding system can set.** `Ai.wcBindable.inputs` declares what one request asks for: `provider`, `messages`, `prompt`, `trigger`, `model`, `system`, `stream`, `temperature`, `maxTokens`, `tools`, `toolChoice`, `maxToolRoundtrips`, `responseSchema` and `responseSchemaName`. `trigger` is also a property, so a store sees it fall back to `false`. Where and how the request goes stays in markup and is not declared: `api-key` (development only; a key must not sit in page state), `forward-credentials`, `base-url`, `api-version` and `stream-options`. `providerOptions` is not declared either: it reaches the provider request itself, and it has no effect in remote mode. Binding systems that check the declaration refuse an undeclared member: `@wcstack/state` 1.21 and later fails the whole `<wcs-state>` on one (`[wcs/tag-member-unknown]`), and never writes a member declared only as a property. Set those from script, or as attributes.
 
 ## Architecture
 
@@ -429,6 +430,8 @@ The exception behind `core.error` stays available in-process as `core.originalEr
 >
 > Also changed: a thrown object that is not an `Error` and has a string `message` (and no `status` / `statusText`) now keeps that `message` — and its `name` — in `core.error`, `core.originalError` and `el.error`; it used to read `"[object Object]"`. A thrown value that cannot be converted to a string no longer makes `send()` reject with the conversion's `TypeError` and leaves `loading` stuck at `true`: it is recorded as an `Error` with the message `"<unstringifiable thrown value>"`, like any other failure. A tool handler that throws is reported to the model by the same rules (see [Error handling within the loop](#error-handling-within-the-loop)): the tool message `{ "error": … }` holds such an object's `message` instead of `"[object Object]"`, and a value `String()` rejects becomes `"<unstringifiable thrown value>"` there — it used to end the whole `send()` with the conversion's `TypeError` on `error` instead of reaching the model.
 
+Request fields of one provider that have no option (Anthropic `thinking`, a beta header, …) are set on the Core as `core.providerOptions`; see [Provider-specific request fields](#provider-specific-request-fields-provideroptions).
+
 ### Custom provider
 
 ```typescript
@@ -436,6 +439,7 @@ import { AiCore } from "@csbc-dev/ai-agent";
 
 const core = new AiCore();
 core.provider = {
+  name: "my-llm",   // optional: the key of this provider's entry in core.providerOptions
   buildRequest(messages, options) {
     return {
       url: `${options.baseUrl}/v1/generate`,
@@ -778,6 +782,7 @@ Event delegation is used — works with dynamically added elements.
 | `maxToolRoundtrips` | `number \| undefined` | Roundtrip cap for tool-use loop (JS property only) |
 | `responseSchema` | `Record<string, any> \| null` | JSON Schema for structured output (JS property only) |
 | `responseSchemaName` | `string \| undefined` | Name tag for providers that accept one (default `"response"` when undefined; JS property only) |
+| `providerOptions` | `AiProviderOptions \| null` | [Provider-specific request fields](#provider-specific-request-fields-provideroptions) (JS property only; local mode only, not declared in `wcBindable`) |
 
 | Method | Description |
 |--------|-------------|
@@ -869,6 +874,8 @@ static wcBindable = {
 `AiCore.wcBindable` itself declares no getters: on a server, `RemoteShellProxy` builds its `update` messages from the Core's declaration, and those must carry the JSON-safe snapshot.
 
 `AiCore.originalError` (the exception behind `error`, for server-side logging) is deliberately **not** declared, so it is never bound, synced or sent — see [Logging the original exception](#logging-the-original-exception-coreoriginalerror).
+
+`AiCore.providerOptions` is not declared either, for the opposite direction: a remote client must not be able to set it — see [Provider-specific request fields server-side](#provider-specific-request-fields-server-side).
 
 ## Framework Integration
 
@@ -1338,6 +1345,27 @@ class ServerAiCore extends AiCore {
 
 `RemoteShellProxy` answers the refused `set` with a `throw`, which `<ai-agent>` reports as `el.error`. The server's history is left as it was.
 
+#### Provider-specific request fields server-side
+
+[`providerOptions`](#provider-specific-request-fields-provideroptions) is a property of the Core, so in remote mode the server sets it, on the Core it creates for the connection:
+
+```ts
+wss.on("connection", (ws) => {
+  const core = new ServerAiCore();
+  core.providerOptions = {
+    anthropic: { body: { output_config: { effort: "low" } } },
+  };
+  // … new RemoteShellProxy(core, transport)
+});
+```
+
+A client can neither set nor read it. It is not a `send` option (a `providerOptions` key in the `send` arguments is ignored), and it is not declared, so `RemoteShellProxy` refuses a `set` for it and never puts it in a `sync` or an `update`. An `<ai-agent>` that has `providerOptions` set in remote mode sends nothing of it and logs one `console.error` saying so. The client still chooses `provider`, so give an entry for each provider you allow.
+
+Two limits:
+
+- **It does not override the client's options.** `temperature`, `system`, `maxTokens` and the rest are whatever the `send` arguments say; pin those in the `send` override, as in the two sections above.
+- **A header goes wherever the request goes.** A header set here is sent to the `baseUrl` of the request. If one of them is a secret (a gateway token), pin `baseUrl` in the `send` override, exactly as for the key.
+
 #### Registering tool handlers server-side
 
 When `<ai-agent>` runs in remote mode, handler functions in `el.tools` are stripped before serialization (functions are not JSON-encodable). The server resolves handlers by name from a process-wide registry populated via `registerTool()`:
@@ -1459,7 +1487,7 @@ bootstrapAi({
 ```typescript
 import type {
   IAiProvider, AiMessage, AiUsage, AiRequestOptions,
-  AiProviderRequest, AiStreamChunkResult,
+  AiProviderRequest, AiStreamChunkResult, AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError, AiAgentCoreValues, AiAgentValues,
   AiRole, AiToolCall, AiTool, AiToolChoice, AiToolCallDelta,
   AiContent, AiContentPart, AiContentTextPart, AiContentImagePart,
@@ -1552,9 +1580,54 @@ class AiCore extends EventTarget {
   get error(): AiHttpError | AiSerializedError | null; // bindable; what the browser receives
   get originalError(): Error | null;                    // not bindable; the exception itself, in-process only
 }
+
+// Provider-specific request fields: AiCore.providerOptions / <ai-agent>.providerOptions.
+interface AiProviderOptionsEntry {
+  body?: Record<string, unknown>;     // fields for the JSON request body
+  headers?: Record<string, string>;   // extra HTTP headers
+}
+type AiProviderOptions = Record<string, AiProviderOptionsEntry>;   // keyed by provider name
+
+interface IAiProvider {
+  readonly name?: string;   // the provider's key in AiProviderOptions
+  // buildRequest / parseResponse / parseStreamChunk
+}
 ```
 
 ## Provider Details
+
+### Provider-specific request fields (`providerOptions`)
+
+Every provider has request fields this package has no option for: Anthropic's `thinking` and `output_config.effort`, a beta header, OpenAI's `reasoning_effort`, a header your gateway asks for. `providerOptions` adds them to the request the provider builds. It is keyed by provider name; each entry takes `body` (fields for the JSON body) and `headers`:
+
+```ts
+core.providerOptions = {
+  anthropic: {
+    body: { thinking: { type: "adaptive" }, output_config: { effort: "low" } },
+    headers: { "anthropic-beta": "<beta-name>" },   // a beta the API knows; it answers an unknown one with a 400
+  },
+  openai: { body: { reasoning_effort: "low" } },
+};
+```
+
+In local mode, set the same value on the element from script:
+
+```js
+document.querySelector("ai-agent").providerOptions = {
+  anthropic: { body: { thinking: { type: "disabled" } } },   // Haiku 5.5: no thinking before the answer
+};
+```
+
+The rules:
+
+- **Only the current provider's entry is used.** The key is the provider's name: `"openai"`, `"anthropic"`, `"azure-openai"`, `"google"`, or the `name` of a [custom provider](#custom-provider) (one without a `name` gets nothing). The entry goes into every provider request of a `send()`, each round of a tool loop included.
+- **It adds; it never replaces.** A body field or header the provider already set stays as it is, and nested objects are merged by the same rule: with a `responseSchema`, `output_config.effort` lands next to the provider's `output_config.format`. So `model`, `messages`, `max_tokens`, the tools and everything else built from the `send` options cannot be changed here. Header names are compared without regard to case.
+- **It does not pin a value.** A field that has an option (`temperature`, `system`, …) is decided by that option whenever the caller passes it; the value here is used only when the option is left out. To fix what a client may send, override `send` on the server ([Pinning the system prompt server-side](#pinning-the-system-prompt-server-side)).
+- **The key is not accepted here.** `Authorization`, `x-api-key`, `api-key` and `x-goog-api-key` are refused when you assign the value. The key goes in `api-key` / `apiKey`.
+- **The value is checked and copied when you assign it.** It must be JSON data; a key set to `undefined` is left out. An unknown key inside an entry, a header value that is not a string, or a value `JSON.stringify` would drop or reshape (a function, `NaN`, a `Date`) throws at the assignment. The stored copy is frozen: to change it, assign a new object. `null` clears it.
+- **It is not a `send` option and not declared in `wcBindable`.** A binding system cannot write it, and in remote mode the element's value is not sent: the server-side Core's own `providerOptions` applies, see [Provider-specific request fields server-side](#provider-specific-request-fields-server-side).
+
+What a model does with a field is between you and the provider: the library sends it, and a field the model refuses comes back as the API's `400` in `error`. The response side is unchanged. For Anthropic, see [the notes on thinking and effort](#anthropic). The OpenAI field above follows OpenAI's documentation and was not run against the API.
 
 ### OpenAI
 
@@ -1592,6 +1665,11 @@ The same control is available as `AiRequestOptions.streamOptions` for direct `Ai
 - Options some models refuse. The library sends what you set, and the API's `400` lands in `el.error`. Checked against the API on 2026-12-06:
   - `temperature`: Opus 4.7 / 4.8 / 5 / 5.5, Sonnet 5 / 5.5, Haiku 5.5 and Fable 5 / 5.1 / 5.2 accept only `1`. Any other value is a `400` (`` `temperature` is deprecated for this model. ``). Leave the attribute off for those models.
   - `toolChoice: { name }`: Fable 5.1 / 5.2, Sonnet 5.5 and Opus 5.5 refuse a forced tool choice with a `400` (`tool_choice: type "tool" and "any" are not supported for this model.`). `"auto"` and `"none"` work. To steer the model toward a tool, say so in the prompt.
+- Thinking and effort: there is no option for them. Send the API's own fields through [`providerOptions`](#provider-specific-request-fields-provideroptions): `{ anthropic: { body: { thinking: { type: "adaptive" }, output_config: { effort: "low" } } } }`. Checked against the API on 2026-12-06:
+  - `output_config: { effort }` is accepted by Haiku 5.5, Sonnet 5.5 and Opus 5.5. Sonnet 5.5 and Opus 5.5 also accept it together with a `responseSchema`.
+  - `thinking: { type: "disabled" }` is accepted by Haiku 5.5, and the answer then uses no thinking tokens. Opus 5.5 refuses it with a `400` (`"thinking.type.disabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.`), and Sonnet 5.5 refuses `thinking: { type: "enabled", budget_tokens }` the same way.
+  - Haiku 5.5 thinks by default. Thinking tokens are part of `completionTokens` and count toward `max_tokens`, and the first character of `content` arrives after them.
+  - Thinking blocks in an answer are skipped: they are not in `content` or `messages`, and a tool loop does not send them back. With thinking on, tool loops ran to the final answer on Haiku 5.5, Sonnet 5.5 and Opus 5.5.
 - System: extracted from messages and placed in top-level `system` field
 - Streaming: SSE with event types (`content_block_delta`, `message_start`, `message_delta`, `message_stop`)
 - Usage: `input_tokens` from `message_start`, `output_tokens` from `message_delta` — merged by Core
@@ -1805,6 +1883,7 @@ It is a declared output (`ai-agent:finish-reason-changed`), so it binds like `us
 - multimodal input widens `AiMessage.content` from `string` to `string | AiContentPart[]`; only `user` messages carry mixed parts on the wire (assistant/system/tool with array content are flattened to concatenated text). Google (Gemini) accepts only `data:` URLs for images — http(s) URLs throw at `buildRequest` with a clear message, rather than letting the API return a cryptic 400.
 - stored assistant messages carry a normalized `finishReason` (`"stop" | "length" | "tool_use" | "safety" | "other"`) — providers map their native `finish_reason` / `stop_reason` / `finishReason` vocabularies into this union; unknown values collapse to `"other"` so the field stays forward-compatible. Safety refusals reach the consumer through this field, not through `el.error` (see [Error contract §Safety refusals](#safety-refusals-are-not-errors))
 - `AiMessage.providerHints` is a namespaced passthrough for provider-specific wire fields (Anthropic prompt caching via `providerHints.anthropic.cacheControl`; see [Provider details §Provider hints](#provider-hints)). Other providers silently ignore unknown namespaces, so the same history is safe to flow through any provider without per-site shaping
+- `providerOptions` is the way to send a provider's own request fields (Anthropic `thinking` / `output_config.effort`, a beta header). It is a property of the Core and of a local-mode element, not a `send` option and not declared: a remote client has no path to it. It only adds to the request the provider built (see [Provider-specific request fields](#provider-specific-request-fields-provideroptions))
 - no provider SDK required — all providers use `fetch` + `ReadableStream` + SSE parsing directly
 
 ## License

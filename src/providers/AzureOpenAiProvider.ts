@@ -4,6 +4,8 @@ import { OpenAiProvider } from "./OpenAiProvider.js";
 import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptions.js";
 
 export class AzureOpenAiProvider extends OpenAiProvider {
+  override readonly name: string = "azure-openai";
+
   override buildRequest(messages: AiMessage[], options: AiRequestOptions): AiProviderRequest {
     validateRequestOptions(options);
     if (!options.baseUrl) {

@@ -16,6 +16,7 @@ export type {
   IConfig, ITagNames, IRemoteConfig, AiPreSyncBehavior,
   IWritableConfig, IWritableTagNames, IWritableRemoteConfig, IAiProvider,
   AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult,
+  AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError,
   AiAgentCoreValues, AiAgentValues,
   AiRole, AiFinishReason, AiToolCall, AiTool, AiToolChoice, AiToolCallDelta,
