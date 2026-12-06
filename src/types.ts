@@ -227,6 +227,9 @@ export interface AiRequestOptions {
   baseUrl?: string;
   apiVersion?: string;
   tools?: AiTool[];
+  // A forced choice (`{ name }`) applies to the first request of a send()
+  // only; the following rounds of the tool loop leave the choice to the
+  // model. "auto" and "none" are sent on every request.
   toolChoice?: AiToolChoice;
   // Defaults to 10. Guards against infinite tool-use loops when a model keeps
   // requesting tools indefinitely.

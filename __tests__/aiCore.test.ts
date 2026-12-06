@@ -3083,6 +3083,133 @@ describe("AiCore", () => {
       expect(core.loading).toBe(false);
     });
 
+    describe("強制のtoolChoice（{ name }）は最初の要求にだけ送る", () => {
+      const weatherTool = (handler: (args: any) => unknown) => ({
+        name: "get_weather",
+        description: "",
+        parameters: { type: "object" },
+        handler,
+      });
+      const sentBody = (index: number) => JSON.parse((fetchSpy.mock.calls[index][1] as RequestInit).body as string);
+
+      it("2回目の要求にはtool_choiceを付けず、toolの結果を見た応答で終わる", async () => {
+        fetchSpy
+          .mockResolvedValueOnce(toolCallResponse("call_1", "get_weather", { location: "Tokyo" }))
+          .mockResolvedValueOnce(finalResponse("22°C in Tokyo."));
+        const handler = vi.fn().mockResolvedValue({ temp: 22 });
+
+        const core = new AiCore();
+        core.provider = "openai";
+        const result = await core.send("Weather in Tokyo?", {
+          model: "gpt-4o",
+          stream: false,
+          tools: [weatherTool(handler)],
+          toolChoice: { name: "get_weather" },
+        });
+
+        expect(result).toBe("22°C in Tokyo.");
+        expect(core.error).toBeNull();
+        expect(handler).toHaveBeenCalledTimes(1);
+        expect(fetchSpy).toHaveBeenCalledTimes(2);
+        expect(sentBody(0).tool_choice).toEqual({ type: "function", function: { name: "get_weather" } });
+        // Repeated here, the forced choice made the model call the tool again
+        // on every round until maxToolRoundtrips aborted the loop (issue #28).
+        expect(sentBody(1)).not.toHaveProperty("tool_choice");
+        // The tool catalog stays: the model may still ask for a tool.
+        expect(sentBody(1).tools).toHaveLength(1);
+      });
+
+      it("モデルが続けてtoolを呼んでも、3回目以降の要求にも付けない", async () => {
+        fetchSpy
+          .mockResolvedValueOnce(toolCallResponse("call_1", "get_weather", { location: "Tokyo" }))
+          .mockResolvedValueOnce(toolCallResponse("call_2", "get_weather", { location: "Osaka" }))
+          .mockResolvedValueOnce(finalResponse("Tokyo 22°C, Osaka 24°C."));
+        const handler = vi.fn().mockResolvedValue({ temp: 22 });
+
+        const core = new AiCore();
+        core.provider = "openai";
+        const result = await core.send("Weather in Tokyo and Osaka?", {
+          model: "gpt-4o",
+          stream: false,
+          tools: [weatherTool(handler)],
+          toolChoice: { name: "get_weather" },
+        });
+
+        expect(result).toBe("Tokyo 22°C, Osaka 24°C.");
+        expect(handler).toHaveBeenCalledTimes(2);
+        expect(sentBody(0)).toHaveProperty("tool_choice");
+        expect(sentBody(1)).not.toHaveProperty("tool_choice");
+        expect(sentBody(2)).not.toHaveProperty("tool_choice");
+      });
+
+      it("Anthropicでも同じ: 最初はtool_choice: { type: \"tool\" }、次の要求には付けない", async () => {
+        fetchSpy
+          .mockResolvedValueOnce(createMockResponse({
+            content: [{ type: "tool_use", id: "toolu_1", name: "get_weather", input: { location: "Tokyo" } }],
+            stop_reason: "tool_use",
+            usage: { input_tokens: 10, output_tokens: 5 },
+          }))
+          .mockResolvedValueOnce(createMockResponse({
+            content: [{ type: "text", text: "22°C in Tokyo." }],
+            stop_reason: "end_turn",
+            usage: { input_tokens: 20, output_tokens: 6 },
+          }));
+
+        const core = new AiCore();
+        core.provider = "anthropic";
+        const result = await core.send("Weather in Tokyo?", {
+          model: "claude-haiku-5-5",
+          maxTokens: 1024,
+          stream: false,
+          tools: [weatherTool(() => ({ temp: 22 }))],
+          toolChoice: { name: "get_weather" },
+        });
+
+        expect(result).toBe("22°C in Tokyo.");
+        expect(core.finishReason).toBe("stop");
+        expect(sentBody(0).tool_choice).toEqual({ type: "tool", name: "get_weather" });
+        expect(sentBody(1)).not.toHaveProperty("tool_choice");
+      });
+
+      it.each(["auto", "none"] as const)("強制ではない %s は毎回の要求に送る", async (choice) => {
+        // "none" has to stay on every request: dropping it would hand the
+        // tools back to a model the caller told not to use them.
+        fetchSpy
+          .mockResolvedValueOnce(toolCallResponse("call_1", "get_weather", {}))
+          .mockResolvedValueOnce(finalResponse("done"));
+
+        const core = new AiCore();
+        core.provider = "openai";
+        await core.send("x", {
+          model: "gpt-4o",
+          stream: false,
+          tools: [weatherTool(() => "ok")],
+          toolChoice: choice,
+        });
+
+        expect(sentBody(0).tool_choice).toBe(choice);
+        expect(sentBody(1).tool_choice).toBe(choice);
+      });
+
+      it("呼び出し側のoptionsオブジェクトは書き換えない", async () => {
+        fetchSpy
+          .mockResolvedValueOnce(toolCallResponse("call_1", "get_weather", {}))
+          .mockResolvedValueOnce(finalResponse("done"));
+        const options = {
+          model: "gpt-4o",
+          stream: false,
+          tools: [weatherTool(() => "ok")],
+          toolChoice: { name: "get_weather" },
+        };
+
+        const core = new AiCore();
+        core.provider = "openai";
+        await core.send("x", options);
+
+        expect(options.toolChoice).toEqual({ name: "get_weather" });
+      });
+    });
+
     it("maxToolRoundtripsが非整数の場合はsendが同期throwする", () => {
       const core = new AiCore();
       core.provider = "openai";
