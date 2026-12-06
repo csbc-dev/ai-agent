@@ -592,21 +592,28 @@ describe("AnthropicProvider", () => {
       expect(mk("pause_turn").finishReason).toBe("other");
     });
 
-    it("構造化出力のtool_useは最終応答扱いなのでfinishReasonをstopに置換する", () => {
-      // Synthetic structured-output tool is an internal transport detail —
-      // surface it as a normal stop so consumers don't see an intermediate
-      // tool-use reason on what is really a terminal JSON response.
+    it("構造化出力の応答はtextブロックのJSONをそのままcontentにし、finishReasonはstop_reasonどおり", () => {
+      // `output_config.format` answers with ordinary text, after an optional
+      // thinking block.
       const result = provider.parseResponse({
-        content: [{
-          type: "tool_use",
-          id: "x",
-          name: "__wc_bindable_structured_response__",
-          input: { ok: true },
-        }],
-        stop_reason: "tool_use",
+        content: [
+          { type: "thinking", thinking: "", signature: "sig" },
+          { type: "text", text: '{"ok":true}' },
+        ],
+        stop_reason: "end_turn",
       });
       expect(result.content).toBe('{"ok":true}');
+      expect(result.toolCalls).toBeUndefined();
       expect(result.finishReason).toBe("stop");
+
+      // Cut off by max_tokens: the text is an incomplete JSON document, and
+      // `finishReason` is what tells the caller not to parse it.
+      const cut = provider.parseResponse({
+        content: [{ type: "text", text: '{"ok":tr' }],
+        stop_reason: "max_tokens",
+      });
+      expect(cut.content).toBe('{"ok":tr');
+      expect(cut.finishReason).toBe("length");
     });
   });
 
@@ -1546,33 +1553,62 @@ describe("Provider — structured output", () => {
   describe("AnthropicProvider", () => {
     const provider = new AnthropicProvider();
 
-    it("合成toolを注入しtool_choiceでそれを強制、streamをfalseにする", () => {
-      const req = provider.buildRequest(
-        [{ role: "user", content: "analyze" }],
-        { model: "claude-sonnet-4", responseSchema: schema, stream: true },
-      );
-      const body = JSON.parse(req.body);
-      expect(body.stream).toBe(false);
-      expect(body.tool_choice).toEqual({ type: "tool", name: "__wc_bindable_structured_response__" });
-      expect(body.tools).toHaveLength(1);
-      expect(body.tools[0]).toMatchObject({
-        name: "__wc_bindable_structured_response__",
-        input_schema: schema,
-      });
+    const build = (options: Record<string, unknown>) => JSON.parse(provider.buildRequest(
+      [{ role: "user", content: "analyze" }],
+      { model: "claude-sonnet-5-5", ...options },
+    ).body);
+
+    it("responseSchemaをoutput_config.formatに変換し、toolもtool_choiceも足さない", () => {
+      const body = build({ responseSchema: schema });
+      expect(body.output_config).toEqual({ format: { type: "json_schema", schema } });
+      // A forced tool_choice is a 400 on Fable 5.1 / 5.2, Sonnet 5.5 and
+      // Opus 5.5, so the request must not carry one (issue #27).
+      expect(body.tools).toBeUndefined();
+      expect(body.tool_choice).toBeUndefined();
     });
 
-    it("parseResponseは合成tool_useをJSON文字列contentとして返しtoolCallsを出さない", () => {
+    it("responseSchemaを指定してもstreamは呼び出し側の指定どおり（既定はtrue）", () => {
+      expect(build({ responseSchema: schema }).stream).toBe(true);
+      expect(build({ responseSchema: schema, stream: true }).stream).toBe(true);
+      expect(build({ responseSchema: schema, stream: false }).stream).toBe(false);
+    });
+
+    it("スキーマは書き換えずに渡す（additionalPropertiesを足さず、制約も落とさない）", () => {
+      // The API refuses this schema (no `additionalProperties: false`,
+      // `minimum` / `maximum`, `maxItems`) with a 400 that names the keyword.
+      // The provider leaves that answer to the API, as with OpenAI's strict mode.
+      const loose = {
+        type: "object",
+        properties: {
+          rating: { type: "integer", minimum: 1, maximum: 5 },
+          tags: { type: "array", items: { type: "string" }, maxItems: 3 },
+        },
+        required: ["rating"],
+      };
+      const before = JSON.parse(JSON.stringify(loose));
+      expect(build({ responseSchema: loose }).output_config.format.schema).toEqual(before);
+      expect(loose).toEqual(before);
+    });
+
+    it("responseSchemaNameは送らない", () => {
+      const body = build({ responseSchema: schema, responseSchemaName: "review" });
+      expect(body.output_config).toEqual({ format: { type: "json_schema", schema } });
+      expect(JSON.stringify(body)).not.toContain("review");
+    });
+
+    it("responseSchema未設定ではoutput_configを含まない", () => {
+      expect(build({})).not.toHaveProperty("output_config");
+    });
+
+    it("parseResponseはtextブロックのJSONをcontentとして返しtoolCallsを出さない", () => {
       const result = provider.parseResponse({
-        content: [{
-          type: "tool_use",
-          id: "irrelevant",
-          name: "__wc_bindable_structured_response__",
-          input: { title: "Good", rating: 4 },
-        }],
+        content: [{ type: "text", text: '{"title":"Good","rating":4}' }],
+        stop_reason: "end_turn",
         usage: { input_tokens: 5, output_tokens: 10 },
       });
       expect(result.content).toBe('{"title":"Good","rating":4}');
       expect(result.toolCalls).toBeUndefined();
+      expect(result.finishReason).toBe("stop");
       expect(result.usage).toEqual({ promptTokens: 5, completionTokens: 10, totalTokens: 15 });
     });
   });

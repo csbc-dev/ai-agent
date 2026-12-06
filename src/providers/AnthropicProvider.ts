@@ -6,13 +6,6 @@ import {
 import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptions.js";
 import { flattenContentToText, parseDataUrl } from "./contentHelpers.js";
 
-// Reserved tool name used internally when emulating structured-output on
-// Anthropic (which lacks a native response_format/json_schema parameter).
-// Responses whose only tool_use block carries this name are unwrapped back
-// into a JSON string content by parseResponse, so callers see structured
-// output the same way as with OpenAI/Google.
-const STRUCTURED_OUTPUT_TOOL = "__wc_bindable_structured_response__";
-
 const DEFAULT_MAX_TOKENS = 4096;
 
 const OFFICIAL_BASE_URL = "https://api.anthropic.com";
@@ -82,21 +75,27 @@ export class AnthropicProvider implements IAiProvider {
         body.tool_choice = this._serializeToolChoice(options.toolChoice);
       }
     }
-    // Anthropic has no native response_format. Emulate by forcing a single
-    // synthetic tool whose input_schema matches the requested shape; the
-    // model's tool_use input then carries the structured payload. Streaming
-    // this reliably would require tracking which content-block index is the
-    // synthetic tool across stateless parseStreamChunk calls — defer to a
-    // non-streaming round-trip for v1.
+    // Structured output: `output_config.format` constrains the answer to the
+    // schema. The JSON comes back as ordinary text (text blocks, `text_delta`
+    // when streaming), so the response side needs nothing special and
+    // `stream` is left as the caller set it.
+    //
+    // Up to 0.4.2 this was emulated with a synthetic tool forced through
+    // `tool_choice: { type: "tool" }`. Fable 5.1 / 5.2, Sonnet 5.5 and
+    // Opus 5.5 answer a forced `tool_choice` with a 400, so do not bring the
+    // emulation back, not even as a fallback: a provider cannot tell which
+    // model will refuse it.
+    //
+    // The schema goes through unchanged, as it does for the other providers.
+    // The API accepts a narrower subset than a tool's `input_schema` did
+    // (every object needs `additionalProperties: false`; `minimum`, `maximum`
+    // and `maxItems` are refused) and answers a schema outside it with a 400
+    // that names the keyword. Do not rewrite the schema here to make it pass:
+    // a dropped constraint would silently change what the caller asked for.
     if (options.responseSchema) {
-      body.stream = false;
-      const syntheticTool = {
-        name: STRUCTURED_OUTPUT_TOOL,
-        description: "Emit the final response as structured JSON conforming to the provided schema.",
-        input_schema: options.responseSchema,
+      body.output_config = {
+        format: { type: "json_schema", schema: options.responseSchema },
       };
-      body.tools = [syntheticTool, ...(body.tools ?? [])];
-      body.tool_choice = { type: "tool", name: STRUCTURED_OUTPUT_TOOL };
     }
 
     return { url, headers, body: JSON.stringify(body) };
@@ -276,21 +275,8 @@ export class AnthropicProvider implements IAiProvider {
     const usage = data.usage ? this._parseUsage(data.usage) : undefined;
     const finishReason = this._normalizeFinishReason(data.stop_reason);
 
-    // Structured-output emulation: a tool_use block with the reserved name is
-    // unwrapped back into a JSON content string; tools field stays empty so
-    // the caller sees a plain structured response rather than a tool-use turn.
-    // The synthetic tool_use is an internal transport detail — surface it as
-    // `finishReason: "stop"` instead of `"tool_use"` so consumers don't treat
-    // a structured-output turn as an intermediate tool-calling turn.
-    const structuredBlock = blocks.find((b: any) => b.type === "tool_use" && b.name === STRUCTURED_OUTPUT_TOOL);
-    if (structuredBlock) {
-      return {
-        content: JSON.stringify(structuredBlock.input ?? {}),
-        usage,
-        finishReason: finishReason === "tool_use" ? "stop" : finishReason,
-      };
-    }
-
+    // A structured-output answer (`output_config.format`) is plain text
+    // blocks holding the JSON, so it takes the same path as any other answer.
     const content = blocks.filter((b: any) => b.type === "text").map((b: any) => b.text).join("");
     const toolUseBlocks = blocks.filter((b: any) => b.type === "tool_use");
     let toolCalls: AiToolCall[] | undefined;
@@ -413,9 +399,7 @@ export class AnthropicProvider implements IAiProvider {
         // `message_delta` carries the final `stop_reason` for the turn, and may
         // also update `output_tokens` in `usage`. Emit both in a single result
         // so AiCore's accumulator sees the finish reason on the same path it
-        // already merges usage on. `stop_reason` is the sole signal here — the
-        // synthetic structured-output mapping only applies to parseResponse
-        // (structured output forces non-streaming upstream).
+        // already merges usage on. `stop_reason` is the sole signal here.
         const finishReason = this._normalizeFinishReason(parsed.delta?.stop_reason);
         const outputTokens = parsed.usage?.output_tokens;
         // The counts in `message_delta.usage` are cumulative. Cache counts
