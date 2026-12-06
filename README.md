@@ -1274,6 +1274,8 @@ class ServerAiCore extends AiCore {
 // wss.on("connection", ws => { const core = new ServerAiCore(); ... })
 ```
 
+**Set `baseUrl` in the same override, always.** It is where the key is sent. `options` comes from the client: a page with `forward-credentials`, or any client that writes the `send` arguments itself, can put its own `baseUrl` there. An override that injects the key and leaves `options.baseUrl` in place delivers the server's key to that host. To accept endpoints from clients, check them against an allowlist here.
+
 Also consider pinning `model` / `provider` / `maxTokens` server-side when the browser value is not trusted — the client can set any value it wants, and the server is the last line of defense for cost and quota controls. The same holds for `system`, which decides what the model is told to do — see the next section.
 
 #### Pinning the system prompt server-side
@@ -1293,6 +1295,7 @@ class ServerAiCore extends AiCore {
     return super.send(prompt, {
       ...options,
       apiKey: process.env.ANTHROPIC_API_KEY!,
+      baseUrl: "https://api.anthropic.com", // where the key goes: never the client's value
       system: SYSTEM_PROMPT, // what the page sent as `system` is not used
     });
   }
