@@ -1364,6 +1364,17 @@ if (import.meta.hot) {
 
 If a production deployment needs a louder signal for bootstrap-ordering bugs (the same module registering twice with different handlers at startup), wrap `registerTool` in application code that checks `getRegisteredTool(name)` first and throws, rather than relying on the dev-only warning.
 
+#### A server Core subclass cannot add members to `<ai-agent>`
+
+`<ai-agent>` always builds its client proxy from `AiCore.wcBindable`, whatever Core the server runs. A subclass on the server can change how the declared members behave (`ServerAiCore` above does), but it cannot widen what the element exposes. When the server Core's own `static wcBindable` declares more than `AiCore` does:
+
+- **An added property does not reach the page.** The server still sends it, in the sync response and in every update, and the client proxy drops it. The element has no such member, and `bind()` on the element never delivers it.
+- **An added command or input has no caller.** Nothing on the element invokes or sets a member `AiCore.wcBindable` does not declare.
+- **Development builds warn on every connection.** The declaration fingerprint differs, so the client logs `declaration fingerprint mismatch between client and server` with the names that exist only on the server, followed by `ignored sync value for undeclared property "…"` and `ignored update for undeclared property "…"`. The first message suggests checking the package version on both sides; with a subclass, the declaration is the cause.
+- **The declared members keep working** — `content`, `messages`, `send()` and the rest are unaffected.
+
+This is by design: `AiCore.wcBindable` is the remote contract of `<ai-agent>`, which is an LLM client. To carry something else next to the conversation (a second output, another command), write a Core and a Shell of your own for it. `@wc-bindable/remote` is used the same way there, and that Core can still run an `AiCore` on the server as its model client.
+
 #### Authenticated deployments (pair with `<auth0-gate>`)
 
 A public WebSocket endpoint that dispenses LLM tokens is a direct cost vector. Production deployments should gate the Core on an authenticated handshake. The recommended pattern is to combine `<auth0-gate>` in remote mode with `createAuthenticatedWSS` from `@wc-bindable/auth0/server`, and use its `createCores` hook to construct `ServerAiCore` only after token verification:
