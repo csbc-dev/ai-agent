@@ -249,6 +249,14 @@ export class OpenAiProvider implements IAiProvider {
     const promptTokens = Number(usage.prompt_tokens) || 0;
     const completionTokens = Number(usage.completion_tokens) || 0;
     const totalTokens = Number(usage.total_tokens) || (promptTokens + completionTokens);
-    return { promptTokens, completionTokens, totalTokens };
+    const result: AiUsage = { promptTokens, completionTokens, totalTokens };
+    // `prompt_tokens` is the whole input; `prompt_tokens_details.cached_tokens`
+    // is the part of it that was served from the prompt cache. The key is
+    // set only for a count the API reported (0 included), never as
+    // `undefined`: `usage` goes over the remote wire. There is no
+    // cache-write count in this API, so `cacheCreationTokens` is never set.
+    const cached = usage.prompt_tokens_details?.cached_tokens;
+    if (typeof cached === "number" && Number.isFinite(cached) && cached >= 0) result.cacheReadTokens = cached;
+    return result;
   }
 }

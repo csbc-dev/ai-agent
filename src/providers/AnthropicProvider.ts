@@ -321,24 +321,40 @@ export class AnthropicProvider implements IAiProvider {
   }
 
   private _parseUsage(usage: any): AiUsage {
-    const promptTokens = Number(usage.input_tokens) || 0;
+    const cache = this._parseCacheUsage(usage);
+    const promptTokens = this._wholeInput(usage, cache);
     const completionTokens = Number(usage.output_tokens) || 0;
     return {
       promptTokens,
       completionTokens,
       totalTokens: promptTokens + completionTokens,
-      ...this._parseCacheUsage(usage),
+      ...cache,
     };
   }
 
   /**
-   * Prompt-cache token counts from an Anthropic `usage` object.
+   * The whole input of a call, which is what `promptTokens` means for every
+   * provider. The Messages API splits it in three: `input_tokens` is the
+   * uncached remainder only, and the tokens read from the prompt cache and
+   * written to it are reported next to it, not inside it. OpenAI's
+   * `prompt_tokens` and Gemini's `promptTokenCount` already are the whole
+   * input, cached part included.
    *
-   * `input_tokens` is the uncached remainder only: tokens read from the cache
-   * (`cache_read_input_tokens`) and tokens written to it
-   * (`cache_creation_input_tokens`) are reported next to it, not inside it.
-   * They are surfaced as their own `AiUsage` fields and left out of
-   * `promptTokens`, whose meaning is unchanged.
+   * Up to 0.5.0 `promptTokens` was `input_tokens` alone, which with caching
+   * in effect is a small fraction of what the model read. Do not go back to
+   * that: `cacheReadTokens` / `cacheCreationTokens` are parts of
+   * `promptTokens`, not additions to it.
+   */
+  private _wholeInput(usage: any, cache: Pick<AiUsage, "cacheReadTokens" | "cacheCreationTokens">): number {
+    return (Number(usage.input_tokens) || 0) + (cache.cacheReadTokens ?? 0) + (cache.cacheCreationTokens ?? 0);
+  }
+
+  /**
+   * Prompt-cache token counts from an Anthropic `usage` object: tokens read
+   * from the cache (`cache_read_input_tokens`) and tokens written to it
+   * (`cache_creation_input_tokens`). They are surfaced as their own
+   * `AiUsage` fields and are also counted in `promptTokens` (see
+   * `_wholeInput`).
    *
    * A key is returned only for a count the API actually reported (a
    * non-negative finite number, 0 included). An absent or malformed field
@@ -402,15 +418,26 @@ export class AnthropicProvider implements IAiProvider {
         // already merges usage on. `stop_reason` is the sole signal here.
         const finishReason = this._normalizeFinishReason(parsed.delta?.stop_reason);
         const outputTokens = parsed.usage?.output_tokens;
-        // The counts in `message_delta.usage` are cumulative. Cache counts
-        // normally arrive with `message_start`; when this event repeats
-        // them, the later value replaces the earlier one in AiCore's merge.
-        const usage = parsed.usage
-          ? {
-            completionTokens: outputTokens != null ? Number(outputTokens) : undefined,
-            ...this._parseCacheUsage(parsed.usage),
+        // The counts in `message_delta.usage` are cumulative, and the later
+        // value replaces the earlier one in AiCore's merge.
+        //
+        // The input side (`promptTokens` and the two cache counts) is taken
+        // from one event as a whole, so that `promptTokens` is always the
+        // sum of the counts next to it. The API repeats `input_tokens` and
+        // both cache counts here; then this event's three counts replace
+        // the ones from `message_start`. An event without `input_tokens`
+        // (an endpoint that sends only `output_tokens`) leaves the input
+        // side as `message_start` gave it — cache counts alone cannot
+        // rebuild the sum.
+        let usage: Partial<AiUsage> | undefined;
+        if (parsed.usage) {
+          usage = { completionTokens: outputTokens != null ? Number(outputTokens) : undefined };
+          const inputTokens = parsed.usage.input_tokens;
+          if (typeof inputTokens === "number" && Number.isFinite(inputTokens) && inputTokens >= 0) {
+            const cache = this._parseCacheUsage(parsed.usage);
+            usage = { ...usage, promptTokens: this._wholeInput(parsed.usage, cache), ...cache };
           }
-          : undefined;
+        }
         if (!finishReason && !usage) return null;
         return {
           ...(usage ? { usage } : {}),
