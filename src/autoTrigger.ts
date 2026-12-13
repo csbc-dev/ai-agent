@@ -31,14 +31,20 @@ function handleClick(event: Event): void {
   // autoTrigger silently swallows failures that did not transit AiCore's own
   // error path.
   //
-  // Guard against double-dispatch: AiCore (`_setError`) and the Shell
-  // (`_setErrorState`) already fire `ai-agent:error` on their own error
-  // paths, so re-dispatching here when `el.error` is already populated would
-  // produce a redundant second event for the same failure. We only dispatch
-  // when the rejection slipped past those channels and left `el.error` null.
+  // The element reports the rejection itself, exactly as it does for the
+  // `trigger` property: `el.error` holds it and `ai-agent:error` carries it,
+  // and a rejection that is already on display is not dispatched twice (see
+  // Ai._reportSendRejection). A click must not differ from `trigger` here —
+  // dispatching the event from this file left `el.error` at null while the
+  // event said otherwise.
   const el = aiElement as any;
   el.send().catch((e: unknown) => {
-    if (el.error != null) return;
+    if (typeof el._reportSendRejection === "function") {
+      el._reportSendRejection(e);
+      return;
+    }
+    // An element under the configured tag that is not this package's class:
+    // all that can be done is to announce the failure on it.
     el.dispatchEvent(new CustomEvent("ai-agent:error", {
       detail: e instanceof Error ? e : new Error(String(e)),
       bubbles: true,

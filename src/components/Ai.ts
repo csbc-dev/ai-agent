@@ -7,7 +7,7 @@ import type {
   IWcBindable, AiMessage, AiHttpError, AiContentPart, AiTool, AiToolChoice, AiFinishReason,
   AiProviderOptions,
 } from "../types.js";
-import { AiCore, inProcessErrorStack } from "../core/AiCore.js";
+import { AiCore, inProcessErrorStack, errorReportCount } from "../core/AiCore.js";
 import { cloneMessage } from "../core/cloneMessage.js";
 import { validateMessages } from "../core/validateMessages.js";
 import { normalizeProviderOptions } from "../core/providerOptions.js";
@@ -22,6 +22,7 @@ import {
 } from "@wc-bindable/remote";
 import { bind } from "@wc-bindable/core";
 import { omitUndefinedProperties } from "../omitUndefinedProperties.js";
+import { raiseError } from "../raiseError.js";
 
 // Errors revived from a Core's frozen AiSerializedError snapshot, keyed by
 // that snapshot. Memoizing keeps the element-level value identity-stable:
@@ -57,6 +58,18 @@ const TRANSPORT_ERROR_CODES: ReadonlySet<string> = new Set([
   // Since @wc-bindable/remote 0.13; it was PROTOCOL_ERROR in 0.11 / 0.12.
   "WC_BINDABLE_SYNC_TIMEOUT",
 ]);
+
+/**
+ * The number a numeric attribute (`temperature`, `max-tokens`) stands for.
+ * An absent, empty or whitespace-only attribute is `undefined`: the option
+ * is left out of the request. Anything else is `Number(value)`, so text that
+ * is not a number (`"abc"`, `"10px"`, `"0,7"`) is `NaN`, and `send()`
+ * refuses it like any other value that is not a usable number.
+ */
+function numberAttribute(value: string | null): number | undefined {
+  if (value === null || value.trim() === "") return undefined;
+  return Number(value);
+}
 
 /**
  * Resolves once `promise` settles — either way; the outcome is read elsewhere
@@ -136,6 +149,9 @@ export class Ai extends HTMLElement {
   private _unbind: (() => void) | null = null;
   private _ws: WebSocket | null = null;
   private _trigger: boolean = false;
+  // The send() calls `trigger` has started that have not settled yet.
+  // `trigger` falls back to false when the last of them settles.
+  private _triggeredSends: number = 0;
   private _warnedApiKeyLeak: boolean = false;
   private _warnedApiKeyDropped: boolean = false;
   private _prompt: string | AiContentPart[] = "";
@@ -148,6 +164,14 @@ export class Ai extends HTMLElement {
   private _warnedProviderOptionsIgnored: boolean = false;
   private _errorState: AiHttpError | Error | null = null;
   private _hasLocalError: boolean = false;
+  // Local mode: the Core's error report count (errorReportCount) at the time
+  // `_errorState` was recorded. See `_showsOwnError`.
+  private _ownErrorAt: number = 0;
+  // Local mode: the few-shot seed from <ai-message> children is settled for
+  // this element — it was applied, `messages` was assigned (any assignment
+  // wins over the seed, `[]` too), or a send() has started. Never reset:
+  // seeding happens at most once per element, also when it is moved.
+  private _seedSettled: boolean = false;
   private _lastProviderError: Error | null = null;
   private _providerUpdate: Promise<unknown> | null = null;
   // Aborted, then replaced by a fresh controller, by every abort() call. A
@@ -220,21 +244,69 @@ export class Ai extends HTMLElement {
     const narrowed = narrowError(error);
     this._errorState = narrowed;
     this._hasLocalError = true;
+    if (this._core) this._ownErrorAt = errorReportCount(this._core);
     this.dispatchEvent(new CustomEvent("ai-agent:error", {
       detail: narrowed,
       bubbles: true,
     }));
   }
 
+  /**
+   * Whether `error` currently is the element's own error (`_errorState`: a
+   * refused `provider`, a rejected send() that `trigger` or a click
+   * reported, a transport failure) and not the Core's.
+   *
+   * The rule: the element's own error is shown until the Core reports
+   * `error` again; from then on the Core's value counts, `null` included.
+   * So `el.error` is the value of the last `ai-agent:error` event.
+   *
+   * - Remote: the bind callback drops `_errorState` when the server's
+   *   `error` arrives, so `_hasLocalError` alone decides. (One exception
+   *   there: while a refused `provider` still blocks send(), that failure
+   *   stays on `error` whatever the server reports.)
+   * - Local: the Core dispatches on this element directly, so there is no
+   *   callback to drop it in. The own error counts as long as the Core's
+   *   report count has not moved since it was recorded. Without this, an
+   *   own error stayed in `el.error` across later successful sends while
+   *   the event said `null`.
+   */
+  private get _showsOwnError(): boolean {
+    if (!this._hasLocalError) return false;
+    if (this._isRemote || this._core === null) return true;
+    return errorReportCount(this._core) === this._ownErrorAt;
+  }
+
   /** Clear only client-side (local) errors; leave server-synced errors untouched. */
   private _clearErrorState(): void {
     if (!this._hasLocalError) return;
+    const shown = this._showsOwnError;
     this._hasLocalError = false;
     this._errorState = null;
+    // An own error the Core has replaced since is not what `error` shows:
+    // dropping it changes nothing a listener could see.
+    if (!shown) return;
     this.dispatchEvent(new CustomEvent("ai-agent:error", {
       detail: this.error,
       bubbles: true,
     }));
+  }
+
+  /**
+   * Puts a rejection of send() on `error`, for the two callers that have
+   * nobody to hand a rejection to: the `trigger` setter and the
+   * `data-aitarget` click delegation (autoTrigger.ts).
+   *
+   * A rejection that already is what `error` shows is not dispatched again:
+   * send() re-throws the pending `provider` failure, which `_applyProvider`
+   * has reported. Any other rejection is new, whatever `error` holds: a
+   * second refused send() must not hide behind the first one's message, or
+   * behind an HTTP error still on display.
+   *
+   * @internal
+   */
+  _reportSendRejection(e: unknown): void {
+    if (e != null && this.error === e) return;
+    this._setErrorState(e);
   }
 
   private _applyProvider(value: string | null): void {
@@ -509,38 +581,43 @@ export class Ai extends HTMLElement {
     this._providerOptions = normalizeProviderOptions(value);
   }
 
+  /**
+   * The `temperature` attribute as a number. `undefined` when the attribute
+   * is absent or empty: the option is left out and the provider's default
+   * applies (`Number("")` would be 0). An attribute that is not a number
+   * (`"abc"`, `"0,7"`) reads as `NaN`, and `"Infinity"` as `Infinity`:
+   * send() then rejects with `temperature must be a finite number`, as
+   * `AiCore.send()` does for the option. Such a value is not dropped: a
+   * request sent without the setting the page asked for looks like a
+   * working one.
+   *
+   * Assigning `null` or `undefined` removes the attribute, so a state store
+   * can unset it with either.
+   */
   get temperature(): number | undefined {
-    const v = this.getAttribute("temperature");
-    // Guard against `Number("")` → 0 and `Number("non-numeric")` → NaN
-    // both silently shipping a bogus value to the provider. `undefined`
-    // here makes AiCore's validation skip the temperature field, which
-    // matches the "attribute absent" intent better than 0/NaN ever could.
-    if (v === null || v === "") return undefined;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : undefined;
+    return numberAttribute(this.getAttribute("temperature"));
   }
 
-  set temperature(value: number | undefined) {
-    if (value !== undefined) {
+  set temperature(value: number | null | undefined) {
+    if (value != null) {
       this.setAttribute("temperature", String(value));
     } else {
       this.removeAttribute("temperature");
     }
   }
 
+  /**
+   * The `max-tokens` attribute as a number, read like `temperature`:
+   * `undefined` when absent or empty, `NaN` for text that is not a number
+   * (`"abc"`, `"10px"`), which send() rejects with `maxTokens must be a
+   * positive integer` together with `0`, negatives and fractions.
+   */
   get maxTokens(): number | undefined {
-    const v = this.getAttribute("max-tokens");
-    // Same guard as `temperature`: `Number("")` is 0 and `Number("abc")`
-    // is NaN, both of which would fail AiCore's positive-integer check
-    // anyway but with a confusing error pointing at the user-supplied
-    // raw value rather than the absent-attribute intent.
-    if (v === null || v === "") return undefined;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : undefined;
+    return numberAttribute(this.getAttribute("max-tokens"));
   }
 
-  set maxTokens(value: number | undefined) {
-    if (value !== undefined) {
+  set maxTokens(value: number | null | undefined) {
+    if (value != null) {
       this.setAttribute("max-tokens", String(value));
     } else {
       this.removeAttribute("max-tokens");
@@ -580,8 +657,16 @@ export class Ai extends HTMLElement {
     // repeated reads (and the declaration getter) return the same instance.
     // The snapshot has no stack; the revived Error takes it from the Core's
     // original exception, which is in this page (see _reviveError).
-    const coreError = this._core?.error;
-    return coreError != null ? Ai._reviveError(coreError) as AiHttpError | Error : this._errorState;
+    //
+    // The element's own error comes first while it is the newer of the two
+    // (see _showsOwnError); once the Core has reported again, the Core's
+    // value counts, `null` included.
+    if (this._showsOwnError) return this._errorState;
+    // Without a Core (remote mode whose connection could not be set up)
+    // there is only the element's own error.
+    if (!this._core) return this._errorState;
+    const coreError = this._core.error;
+    return coreError != null ? Ai._reviveError(coreError) as AiHttpError | Error : null;
   }
 
   get usage(): any {
@@ -625,6 +710,13 @@ export class Ai extends HTMLElement {
         .then(() => this._clearErrorState())
         .catch((e: unknown) => this._setErrorState(e));
     } else if (this._core) {
+      // An assignment decides the history from here on: the few-shot seed
+      // from <ai-message> children is not applied over it afterwards. That
+      // holds for `[]` too (a page that clears the history before connect,
+      // a state store whose initial value is empty) and at any time, before
+      // or after connect. A refused value (the validation above) settles
+      // nothing.
+      this._seedSettled = true;
       this._core!.messages = value;
     }
   }
@@ -637,20 +729,25 @@ export class Ai extends HTMLElement {
     const v = !!value;
     if (v) {
       this._trigger = true;
+      this._triggeredSends++;
       this.dispatchEvent(new CustomEvent("ai-agent:trigger-changed", {
         detail: true,
         bubbles: true,
       }));
       // send() normally surfaces failures through `ai-agent:error` via the
       // core / _setErrorState. Early-failure paths that reject *before* the
-      // core dispatches (e.g. remote mode unreachable, invalid provider in
-      // local mode) still reach here as a rejection — route them into the
-      // same error channel instead of swallowing silently.
+      // core dispatches (an empty prompt, a missing model, remote mode
+      // unreachable, an invalid provider) still reach here as a rejection —
+      // route them into the same error channel instead of swallowing
+      // silently (see _reportSendRejection).
       this.send().catch((e: unknown) => {
-        if (!this._hasLocalError && this._core?.error == null) {
-          this._setErrorState(e);
-        }
+        this._reportSendRejection(e);
       }).finally(() => {
+        // `trigger` is true while a send() it started is running. Writing
+        // `true` again starts a second send() (which aborts the first); the
+        // first one settling must not report `false` while the second is
+        // still loading.
+        if (--this._triggeredSends > 0) return;
         this._trigger = false;
         this.dispatchEvent(new CustomEvent("ai-agent:trigger-changed", {
           detail: false,
@@ -681,9 +778,22 @@ export class Ai extends HTMLElement {
 
   /**
    * Seed `_core.messages` from `<ai-message kind="user|assistant">` children
-   * for few-shot prompt templates declared in markup. Runs once at connect
-   * time and only when the core's history is still empty so programmatic
-   * `el.messages = [...]` before connect wins.
+   * for few-shot prompt templates declared in markup. Applied at most once
+   * per element (`_seedSettled`), and never over an assignment: any
+   * `el.messages = …`, before or after connect and `[]` included, settles
+   * the seed, so the assigned history wins.
+   *
+   * Called from a microtask after connect, at `DOMContentLoaded` when the
+   * document was still being parsed at connect, and by send() right before
+   * the first request. The later calls cover the two cases where the first
+   * comes too early or too late:
+   * - send() in the task that inserted the element runs before the
+   *   microtask. Seeding after it would be skipped for good, since the
+   *   history is the conversation by then.
+   * - When the element's definition exists before the HTML parser reaches
+   *   the tag (a script that ran earlier), `connectedCallback` and its
+   *   microtask run before the parser has added any child. The first call
+   *   finds nothing and leaves the seed unsettled.
    *
    * kind="system" children are intentionally skipped — they flow through
    * `_collectSystem()` into `options.system` on each send, not into the
@@ -696,7 +806,7 @@ export class Ai extends HTMLElement {
   private _seedMessagesFromDom(): void {
     if (this._isRemote) return;
     if (!this._core) return;
-    if (this._core.messages.length > 0) return;
+    if (this._seedSettled) return;
 
     const tag = config.tagNames.aiMessage;
     const els = Array.from(this.querySelectorAll<AiMessageElement>(tag));
@@ -709,6 +819,7 @@ export class Ai extends HTMLElement {
       }
     }
     if (seed.length > 0) {
+      this._seedSettled = true;
       this._core.messages = seed;
     }
   }
@@ -775,6 +886,19 @@ export class Ai extends HTMLElement {
       throw providerError;
     }
     if (proxy) {
+      // A `temperature` / `max-tokens` attribute that is not a usable number
+      // is refused here with the Core's own message. The server's
+      // AiCore.send() would refuse it too, but `NaN` and `Infinity` are not
+      // JSON data: the proxy would reject the call first, with
+      // WC_BINDABLE_INVALID_JSON_VALUE instead of naming the option.
+      const temperature = this.temperature;
+      const maxTokens = this.maxTokens;
+      if (temperature !== undefined && !Number.isFinite(temperature)) {
+        raiseError(`temperature must be a finite number, got ${temperature}.`);
+      }
+      if (maxTokens !== undefined && (!Number.isInteger(maxTokens) || maxTokens <= 0)) {
+        raiseError(`maxTokens must be a positive integer, got ${maxTokens}.`);
+      }
       try {
         // Strip `handler` from tools before serialization — functions are not
         // JSON-encodable. The server resolves handlers by name from the
@@ -821,8 +945,6 @@ export class Ai extends HTMLElement {
         //
         // Use invokeWithOptions with timeoutMs: 0 to disable the default 30s
         // timeout — AI inference and long streaming responses routinely exceed it.
-        const temperature = this.temperature;
-        const maxTokens = this.maxTokens;
         const streamOptions = this.streamOptions;
         return await proxy.invokeWithOptions("send", [omitUndefinedProperties(this._prompt), {
           model: this.model,
@@ -867,7 +989,10 @@ export class Ai extends HTMLElement {
       throw this._errorState ?? new Error("[@csbc-dev/ai-agent] Ai is not initialized yet. Attach the element to the DOM before calling send().");
     }
     this._core.providerOptions = this._providerOptions;
-    return this._core.send(this._prompt, {
+    // The few-shot seed must be in the history before the request is built
+    // (see _seedMessagesFromDom for when the connect-time call misses it).
+    this._seedMessagesFromDom();
+    const sent = this._core.send(this._prompt, {
       model: this.model,
       stream: this.stream,
       temperature: this.temperature,
@@ -883,6 +1008,11 @@ export class Ai extends HTMLElement {
       ...(this._responseSchemaName !== undefined ? { responseSchemaName: this._responseSchemaName } : {}),
       ...(this.streamOptions !== undefined ? { streamOptions: this.streamOptions } : {}),
     });
+    // The Core accepted the call (a refused one throws above and settles
+    // nothing): from here on the history is the conversation, and children
+    // that show up later are not seeded into it.
+    this._seedSettled = true;
+    return sent;
   }
 
   abort(): void {
@@ -921,6 +1051,14 @@ export class Ai extends HTMLElement {
     // Deferred to a microtask so child `<ai-message>` elements have a
     // chance to upgrade when constructed imperatively before append.
     queueMicrotask(() => this._seedMessagesFromDom());
+    // While the document is still being parsed, the children may not be
+    // there yet at that microtask (the definition was registered before the
+    // parser reached the tag). Look again once the document is parsed, so
+    // `messages` shows the seed without waiting for the first send().
+    const doc = this.ownerDocument;
+    if (doc.readyState === "loading") {
+      doc.addEventListener("DOMContentLoaded", () => this._seedMessagesFromDom(), { once: true });
+    }
   }
 
   attributeChangedCallback(name: string, _oldValue: string | null, newValue: string | null): void {

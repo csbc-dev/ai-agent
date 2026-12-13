@@ -129,3 +129,106 @@ describe("Ai.wcBindable の inputs", () => {
     }
   });
 });
+
+describe("<ai-agent> の messages を store に束縛したまま送信する", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    document.body.innerHTML = "";
+  });
+
+  const answer = (content: string): Response => ({
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: new Headers({ "Content-Type": "application/json" }),
+    body: null,
+    json: () => Promise.resolve({ choices: [{ message: { content } }] }),
+    text: () => Promise.resolve(""),
+  }) as unknown as Response;
+
+  it("送信が、自分の messages の更新の書き戻しで中断されることはない", async () => {
+    let respond!: (response: Response) => void;
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(
+      () => new Promise<Response>((resolve) => { respond = resolve; }),
+    );
+    const { el, stateEl } = await mount();
+    el.setAttribute("no-stream", "");
+
+    await stateEl.createStateAsync("writable", async (state: any) => {
+      state.userInput = "hello";
+      state.sendRequested = true;
+    });
+    await settle();
+    await settle();
+
+    // 応答待ちのまま: messages への代入は送信を中断するので、store が受け取った
+    // 更新を要素へ書き戻していたら、ここで loading は false になっている。
+    expect(fetchSpy).toHaveBeenCalledOnce();
+    expect(el.loading).toBe(true);
+
+    respond(answer("hi there"));
+    await settle();
+    await settle();
+
+    expect(el.content).toBe("hi there");
+    expect(el.error).toBeNull();
+    const expected = [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi there" },
+    ];
+    expect(el.messages).toEqual(expected);
+    await stateEl.createStateAsync("readonly", async (state: any) => {
+      expect(JSON.parse(JSON.stringify(state.chatHistory))).toEqual(expected);
+      expect(state.assistantText).toBe("hi there");
+      expect(state.isLoading).toBe(false);
+      expect(state.sendRequested).toBe(false);
+    });
+  });
+
+  it("送信中に store 側で履歴を置き換えると、送信は中断され、置き換えた履歴が残る", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => new Promise<Response>((_resolve, reject) => {
+      (init as RequestInit).signal?.addEventListener("abort", () => {
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      });
+    }));
+    const { el, stateEl } = await mount();
+    el.setAttribute("no-stream", "");
+
+    await stateEl.createStateAsync("writable", async (state: any) => {
+      state.userInput = "hello";
+      state.sendRequested = true;
+    });
+    await settle();
+    expect(el.loading).toBe(true);
+
+    await stateEl.createStateAsync("writable", async (state: any) => {
+      state.chatHistory = [];
+    });
+    await settle();
+    await settle();
+
+    expect(el.loading).toBe(false);
+    expect(el.messages).toEqual([]);
+    expect(el.error).toBeNull();
+  });
+
+  it("store の初期値（[]）は代入として扱われ、<ai-message> の few-shot は種まきされない", async () => {
+    document.body.innerHTML = `
+      <wcs-state json='${JSON.stringify(INITIAL)}'></wcs-state>
+      <ai-agent provider="openai" model="m" base-url="http://localhost:1" data-wcs="${BINDINGS}">
+        <ai-message kind="user">2+2?</ai-message>
+        <ai-message kind="assistant">4.</ai-message>
+      </ai-agent>`;
+    const stateEl = document.querySelector("wcs-state") as any;
+    await stateEl.connectedCallbackPromise;
+    await getBindingsReady(document);
+    await settle();
+    const el = document.querySelector("ai-agent") as Ai;
+
+    await stateEl.createStateAsync("readonly", async (state: any) => {
+      // 要素と store が同じ履歴を持つこと（どちらが勝ったにせよ、食い違わない）。
+      expect(JSON.parse(JSON.stringify(state.chatHistory))).toEqual(el.messages);
+    });
+    expect(el.messages).toEqual([]);
+  });
+});
