@@ -300,7 +300,7 @@ These properties control inference execution:
 | `api-key` | `string` | API key (development only — use a backend proxy in production) |
 | `system` | `string` | System message (shortcut, attribute) |
 | `prompt` | `string \| AiContentPart[]` | User input — string for text, array for multimodal (text + image). JS property. See [Multimodal](#multimodal). |
-| `trigger` | `boolean` | One-way send trigger |
+| `trigger` | `boolean` | One-way send trigger: writing `true` calls `send()`; it reads `true` until that `send()` has settled. Writing `false` does nothing (use `abort()` to stop). |
 | `no-stream` | `boolean` | Disable streaming |
 | `temperature` | `number` | Generation temperature. Newer Claude models refuse it, see [Anthropic](#anthropic). |
 | `max-tokens` | `number` | Maximum output tokens |
@@ -360,12 +360,18 @@ interface IAiProvider {
     delta?: string;
     usage?: Partial<AiUsage>;
     toolCallDeltas?: AiToolCallDelta[];   // accumulated by AiCore across chunks
-    done: boolean;
+    finishReason?: AiFinishReason;        // on the chunk that says why the turn ended
+    error?: { type?: string; message: string };   // the provider reported a failure inside the stream
+    done: boolean;                        // true on the end-of-stream marker
   } | null;
 }
 ```
 
 Tool use, structured output, and multimodal input all flow through the same three methods — `buildRequest` reads the extra `AiRequestOptions` fields (`tools`, `toolChoice`, `responseSchema`, array `content` on user messages), `parseResponse` / `parseStreamChunk` emit `toolCalls` / `toolCallDeltas` when the provider returned them. Custom providers that only need plain text can leave the optional fields undefined.
+
+**A stream must report its end.** `AiCore` takes a stream as complete when the provider said so: a chunk with `done: true` (OpenAI's `[DONE]`, Anthropic's `message_stop`), or a `finishReason` on any chunk (Gemini has no end marker, and OpenAI-compatible servers that never send `[DONE]` still send `finish_reason`). A stream that closes with neither was cut off, and the `send()` fails. A chunk with `error` fails it too. See [Failures inside a stream](#failures-inside-a-stream). A custom provider therefore returns `done: true` or a `finishReason` at least once per stream.
+
+**The provider is fixed when `send()` starts.** A `send()` reads its whole answer, every round of a tool-use loop included, with the provider and the `providerOptions` that were set when it was called. Changing either while it runs takes effect from the next `send()` and does not stop the running one.
 
 `AzureOpenAiProvider` extends `OpenAiProvider`, overriding only `buildRequest` for Azure-specific URL and header construction.
 
@@ -386,6 +392,14 @@ fetch → ReadableStream → TextDecoder → SseParser → Provider.parseStreamC
                                                           ↓
                                          wc-bindable-protocol binding
 ```
+
+How the stream is read:
+
+- **A response that is not `text/event-stream` is read as one JSON body**, even when streaming was asked for (a proxy that buffers, a server without streaming support). `streaming` stays `false` and `content` arrives in one piece.
+- **Lines may end in CRLF, LF or a lone CR.**
+- **An event the provider cannot parse is skipped** and the stream goes on. In development a `Failed to parse stream chunk` warning names it.
+- **`send()` returns at the end marker.** It does not wait for the server to close the connection (some OpenAI-compatible servers keep it open after `[DONE]`); the rest of the body is cancelled.
+- **A stream that fails or is cut off is a failed `send()`**, not a short answer. See [Failures inside a stream](#failures-inside-a-stream).
 
 ## Headless Usage (Core only)
 
@@ -451,9 +465,12 @@ core.provider = {
     return { content: data.text };
   },
   parseStreamChunk(_event, data) {
+    // The stream must report its end: `done: true` here, or a `finishReason`.
     if (data === "[DONE]") return { done: true };
     try {
       const parsed = JSON.parse(data);
+      // A failure the server reports after it answered 200.
+      if (parsed.error) return { error: { message: String(parsed.error) }, done: true };
       return { delta: parsed.token, done: false };
     } catch { return null; }
   },
@@ -466,7 +483,7 @@ core.provider = {
 
 1. appends `{ role: "user", content: prompt }` to messages
 2. on success, appends `{ role: "assistant", content }` to messages
-3. on error, removes the user message (keeps history clean for retry)
+3. on error or abort, removes what it appended (keeps history clean for retry)
 
 Read and write the history via the `messages` property:
 
@@ -482,6 +499,10 @@ aiEl.messages = [];
 // Restore from saved state
 aiEl.messages = savedMessages;
 ```
+
+**Assigning `messages` while a `send()` runs aborts that `send()`.** The assigned value is the history from then on: the running call resolves to `null`, adds nothing to it and sets no `error`, like any [abort](#abort). This holds for every assignment, also one that writes back the value just read (`el.messages = el.messages`), so do not echo `messages` back into the element while it is loading. A refused assignment (a malformed message) aborts nothing. A state store bound to `messages` is fine as long as it writes only when its own value changes; `@wcstack/state` does.
+
+Versions up to 0.6.0 let the request go on, and its answer was appended to the newly assigned history: clearing a conversation during a send left a lone assistant message behind.
 
 ## Tool use
 
@@ -523,14 +544,16 @@ Tool-use events are dispatched on the element but are **not** part of the `wc-bi
 | Event | `detail` | Fires |
 |---|---|---|
 | `ai-agent:tool-call-requested` | `{ toolCall: { id, name, arguments } }` | Before handler invocation. Useful for "Looking up weather..." UI indicators. |
-| `ai-agent:tool-call-completed` | `{ toolCall, result }` on success, `{ toolCall, error }` on failure / unknown tool | After handler resolves or throws. |
+| `ai-agent:tool-call-completed` | `{ toolCall, result }` on success, `{ toolCall, error }` on failure / unknown tool | After handler resolves or throws. Every `requested` gets exactly one `completed`, also when the `send()` was aborted while the handler ran (its result is then dropped). |
 
 ### Error handling within the loop
 
 - **Handler throws.** Captured into the tool message content as `{ error: "<message>" }` JSON. The model receives this and typically recovers on the next turn. No rejection bubbles out of `send()`, and `el.error` is not set, whatever the handler throws. `<message>` follows the rules `error` applies to a failure of `send()` itself ([Headless Usage](#headless-usage-core-only)): an `Error`'s `message`; `HTTP <status> <statusText>` for a value with a finite numeric `status` and a `statusText` (a thrown `Response`, …); the `message` of any other object that has a string one (a plain `{ code, message }`); otherwise `String(value)`, or `"<unstringifiable thrown value>"` when `String()` throws. The `error` of the `ai-agent:tool-call-completed` detail is the same string.
-- **Unknown tool name.** Same treatment — tool message carries an `error` payload, the loop continues.
+- **Handler result.** A string is passed to the model as is; any other value goes through `JSON.stringify` (`undefined` and `null` become `"null"`). A value it throws on (a `BigInt`, a cycle) or has no text for (a function, a symbol, an object whose `toJSON()` returns `undefined`) is a failed call, like a throw: the tool message is `{ error: "<message>" }` and the loop continues. Versions up to 0.6.0 ended the whole `send()` on `error` for a function or a symbol.
+- **Unknown tool name, or no handler.** Same treatment — tool message carries an `error` payload, the loop continues. The payload tells the two apart: a name that was not declared on this `send()` (`… is not defined on this send() invocation.`), or a declared tool whose handler is nowhere to be found — not on the `tools` entry, not in the Core's registry, not in the process registry (`… has no handler …`). A missing handler is not checked before the request goes out.
+- **Arguments that are not valid JSON.** The handler is not called. The parse error becomes the tool message's `{ error }`, and the loop continues, so the model can send the call again. Arguments cut off because the stream itself was cut off never get this far: that `send()` fails (see [Failures inside a stream](#failures-inside-a-stream)).
 - **`maxToolRoundtrips` exceeded.** `send()` resolves to `null`, `el.error` is set to an `Error`, and the messages pushed by this call are rolled back. Subsequent calls start fresh.
-- **Abort.** `abort()` during a tool handler await or between turns rolls back this send's messages cleanly.
+- **Abort.** `abort()` ends the `send()` at once, also while a tool handler is running, and rolls back this send's messages. It does not wait for the handler, and it does not stop it: a handler gets no abort signal and runs to its end, where its result is dropped (its `ai-agent:tool-call-completed` still fires). The same holds for the other two things that abort a `send()`: a new `send()`, and assigning `messages`. Versions up to 0.6.0 held the aborted `send()` — `loading` still `true`, its messages still in the history — until the handler returned, so a handler that never returned left the element stuck and a later `send()` carried a tool call without a result.
 
 ### `content` state across tool-use rounds
 
@@ -678,22 +701,39 @@ const aiEl = document.querySelector("ai-agent");
 aiEl.abort(); // Cancels streaming or pending request
 ```
 
-A new `send()` call automatically aborts any previous request.
+A new `send()` call automatically aborts any previous request, and so does assigning `messages` (see [Conversation History](#conversation-history)). A `send()` that is refused by validation (empty `prompt`, missing `model`, an invalid option) changes nothing: the running request goes on, and `error` keeps its value.
+
+**An abort takes effect at once.** When `abort()` returns, the aborted `send()`'s messages are already out of `messages`. `loading` / `streaming` turn `false` and the call resolves to `null` right after that, without waiting for the network or for a tool handler (see [Error handling within the loop](#error-handling-within-the-loop)). The request a new `send()` builds therefore never contains what the aborted one had added.
+
+Versions up to 0.6.0 took the messages out only after the aborted call had unwound. A `send()` made while another was running, a double click on a send button, or `abort()` followed by `send()` in the same task therefore sent the aborted prompt along with the new one.
 
 In [remote mode](#remote-mode), `abort()` also cancels a `send()` that has not been sent to the server yet — one still waiting for the server to acknowledge a `provider` change. That call is never sent: it resolves to `null` at once, and because nothing reached the server, `loading` / `error` / `messages` are left as they are. A `send()` made after the `abort()` is not affected. If that acknowledgement reports a failed `provider` change, the cancelled call still resolves to `null`; the failure is in `error` and the next `send()` refuses as usual. Removing the element is not an abort in remote mode: it settles every pending `send()` — this one included — as a transport failure (`null`, `error` with `code: "WC_BINDABLE_DISPOSED"`; see [Error contract](#error-contract)). Whichever comes first decides: an `abort()` made right after the removal no longer changes that, and a call already cancelled by `abort()` is not reported as disposed.
 
 ### What stays in state after abort
 
 - **`messages`** — rolled back. The `{ role: "user", ... }` push from the aborted `send()` (and any tool-result / intermediate assistant turns from a tool-use loop) is removed so retry sees a clean history.
-- **`content`** — **left as the partial assistant text accumulated up to the abort point.** It is not cleared. The next `send()` resets it on the first delta of the new turn. If you want abort to clear the visible response immediately, observe the `loading` → `false` transition and wipe the bound view yourself.
+- **`content`** — **left as the partial assistant text accumulated up to the abort point.** It is not cleared. The last `ai-agent:content-changed` carries that same text, so a bound view and the property agree (the same holds after a failure). The next `send()` resets it to `""` when it starts, before any answer arrives. If you want abort to clear the visible response immediately, observe the `loading` → `false` transition and wipe the bound view yourself.
 - **`loading` / `streaming`** — both reset to `false`.
 - **`usage`** — kept at whatever the partial stream reported (it is reset to `null` at the start of the next `send()`).
 - **`finishReason`** — `null`. It was reset when the aborted `send()` started, and an aborted `send()` has no answer whose ending it could describe.
-- **`error`** — not set. Aborts are treated as a normal control-flow signal, not a failure. `send()` resolves to `null`.
+- **`error`** — not set. Aborts are treated as a normal control-flow signal, not a failure. `send()` resolves to `null`. The abort wins over whatever the request was about to report: aborting while an HTTP error response is still being read sets no `error` either.
 
 ### Retry and backoff
 
 `<ai-agent>` does **not** retry failed requests, apply exponential backoff, or rate-limit on its own. Provider 4xx/5xx surface as `el.error` with the raw status — the consumer decides whether to retry, switch model, surface to the user, or queue for later. Retry policy belongs at the proxy layer (where you can apply per-tenant quotas) or in framework state (where you can debounce against UI intent), not inside the I/O primitive.
+
+**There is no built-in timeout either.** A request whose response never comes, a stream that stops sending, and a tool handler that never returns all leave `loading` at `true` until something ends the `send()`. A generation can legitimately take minutes, so the limit is the consumer's to set; `abort()` ends the `send()` in each of these cases:
+
+```js
+const timer = setTimeout(() => aiEl.abort(), 60_000);
+try {
+  const answer = await aiEl.send();   // null when the timer aborted it
+} finally {
+  clearTimeout(timer);
+}
+```
+
+A timeout is an abort: `send()` resolves to `null` and `error` stays `null`. To cut off a stalled stream instead of a slow one, restart the timer from an `ai-agent:content-changed` listener.
 
 `AiHttpError` exposes `retryAfter?: number` (seconds) populated from the response's `Retry-After` header when the provider sends one (commonly on 429 / 503, and on Anthropic's 529 overload). Both delta-seconds and HTTP-date forms of the header are normalized; past-dated or missing values leave the field `undefined`. A consumer-side retry queue can read this directly instead of parsing `body`:
 
@@ -733,12 +773,15 @@ console.log(aiEl.streaming);  // false
 | `temperature` | any finite `number` | `NaN`, `±Infinity` |
 | `max-tokens` / `maxTokens` | positive integer (`>= 1`) | `0`, negative, `NaN`, non-integer (e.g. `1.5`) |
 | `provider` (attribute) | `"openai" \| "anthropic" \| "azure-openai" \| "google"` | anything else |
+| `model` | a non-empty string | missing or empty |
 
 Behavior on invalid input:
 
 - `core.send()` throws `Error("... temperature must be a finite number, got ...")` / `Error("... maxTokens must be a positive integer, got ...")` synchronously.
-- `<ai-agent>` `send()` rejects with the same error; no HTTP request is dispatched.
-- `<ai-agent>` `provider` attribute: `setAttribute("provider", "bogus")` does **not** throw through `attributeChangedCallback`. The previous request is halted, `el.error` is populated, and any subsequent `send()` rejects until the attribute is corrected. The DOM attribute stays as the user wrote it for inspectability.
+- `<ai-agent>` `send()` rejects with the same error; no HTTP request is dispatched. That holds in remote mode too: the element checks the two numbers before anything is sent to the server.
+- **The `temperature` and `max-tokens` attributes are read as numbers, and text that is not a number is rejected like `NaN`**: `temperature="abc"`, `temperature="0,7"`, `max-tokens="10px"` make `send()` reject. An absent attribute, an empty one (`temperature=""`) and a whitespace-only one all mean "not set": the option is left out of the request. Assigning `null` or `undefined` to the `temperature` / `maxTokens` property removes the attribute. Versions up to 0.6.0 sent the request without the option when the attribute was not a number, and `el.temperature = null` wrote the attribute `"null"`.
+- `<ai-agent>` `provider` attribute: `setAttribute("provider", "bogus")` does **not** throw through `attributeChangedCallback`. `el.error` is populated, and any subsequent `send()` rejects until the attribute is corrected; correcting it clears that error. A request already running is **not** stopped: it finishes with the provider it started with (call `abort()` to stop it). The DOM attribute stays as the user wrote it for inspectability.
+- A rejected `send()` changes nothing else: `messages` and `error` keep their values, and a request already running goes on.
 - Providers invoked directly (`new OpenAiProvider().buildRequest(...)`) apply the same validation, so every path is consistent.
 
 ## Optional DOM Triggering
@@ -751,6 +794,8 @@ If `autoTrigger` is enabled (default), clicking an element with `data-aitarget` 
 ```
 
 Event delegation is used — works with dynamically added elements.
+
+A click has nobody to hand a rejected `send()` to, so a refusal (an empty `prompt`, a missing `model`, an invalid option) is reported the way `trigger` reports it: `el.error` holds the `Error` and `ai-agent:error` fires, on every refused click. The next `send()` that starts clears it. Versions up to 0.6.0 fired the event and left `el.error` at `null`.
 
 ## Elements
 
@@ -798,19 +843,29 @@ Declarative prompt content. Two use cases in a single element:
 | `kind` | Behavior |
 |---|---|
 | `system` (default) | Becomes `options.system` for every `send()`. If the `system` attribute is set on `<ai-agent>`, that attribute wins and this element is ignored. Only the first such child is used. In [remote mode](#remote-mode) the text is sent from the page to the server with every `send()`; when the server pins the system prompt, leave this element out — see [Pinning the system prompt server-side](#pinning-the-system-prompt-server-side). |
-| `user` / `assistant` | Seeded into `messages` at `connectedCallback` time as a **few-shot template**. All such children are collected in document order. Seeding is skipped if `messages` was set programmatically before connect, or in remote mode (the server owns conversation state). |
+| `user` / `assistant` | Seeded into `messages` once, as a **few-shot template**. All such children are collected in document order. Seeding is skipped if `messages` was assigned (see the seeding rules below), or in remote mode (the server owns conversation state). |
 
 > **Why `kind`, not `role`?** The W3C `HTMLElement.role` ARIA reflection collides with custom values like `"system"` / `"user"`, which are not valid ARIA roles and would pollute the accessibility tree. `<ai-message>` therefore uses `kind`; a bare `role` attribute is ignored (an `<ai-message>` with only `role="user"` resolves to the `"system"` default).
 
 The message content is taken from the element's text content with `String.prototype.trim()` applied — leading/trailing whitespace and indentation newlines from HTML authoring are stripped, so `<ai-message>\n  Hello\n</ai-message>` seeds `"Hello"`. If you need literal trailing whitespace in a few-shot example, set `messages` programmatically instead. Shadow DOM suppresses rendering. Whitespace-only children are skipped during seeding.
 
-**Ordering contract.** On `connectedCallback`, children are walked once in **document order**. The first child whose `kind` resolves to `"system"` (explicit `kind="system"` or no `kind` attribute at all) becomes `options.system`; all `kind="user"` / `kind="assistant"` children are concatenated into the seed `messages` array in the order they appear. System and user/assistant children can therefore be interleaved in markup without affecting the seeded conversation — the system-prompt and history channels are independent.
+**Ordering contract.** Children are walked in **document order**. The first child whose `kind` resolves to `"system"` (explicit `kind="system"` or no `kind` attribute at all) becomes `options.system`, read again on every `send()`; all `kind="user"` / `kind="assistant"` children are concatenated into the seed `messages` array in the order they appear. System and user/assistant children can therefore be interleaved in markup without affecting the seeded conversation — the system-prompt and history channels are independent. A child with any other `kind` goes into neither.
 
-**Dynamic `<ai-message>` additions after connect are not re-seeded.** Seeding runs once, right after `connectedCallback` in a microtask (so children constructed imperatively before `appendChild` have time to upgrade). Children added after that point are ignored — to grow a few-shot template dynamically, push directly to `el.messages`:
+**Seeding rules.** The few-shot seed is applied at most once per element, and an assignment always wins over it:
+
+- **When.** Right after `connectedCallback`, in a microtask (so children constructed imperatively before `appendChild` have time to upgrade). If there were no `user` / `assistant` children yet, the element looks again when the document has finished parsing, and at the latest right before the first `send()` builds its request. The later looks cover a `send()` made in the same task that inserted the element, and a page where the element's definition was registered before the parser reached the tag (the element then connects before its children exist).
+- **An assignment settles it.** Once `el.messages` has been assigned — before or after connect, and `[]` counts — the children are never seeded over it. A refused assignment (a malformed message) settles nothing.
+- **A state store bound to `messages` is an assignment.** The store writes its initial value into the element, so the store's history wins and the children are ignored, also when that initial value is `[]`. Put the few-shot examples into the store's initial value instead.
+- **The first accepted `send()` settles it.** From then on the history is the conversation: `<ai-message>` children added later are ignored.
+- **Once means once.** Moving the element in the document, or clearing `messages` and re-attaching it, does not seed again.
+
+To grow a few-shot template dynamically, push directly to `el.messages`:
 
 ```js
 el.messages = [...el.messages, { role: "user", content: "..." }, { role: "assistant", content: "..." }];
 ```
+
+Versions up to 0.6.0 seeded only in that first microtask and only into an empty history. A `send()` in the inserting task went out without the examples, an element defined before it was parsed never got them, `messages = []` before connect was overwritten by the seed, and an element moved after its history had been cleared was seeded a second time.
 
 ```html
 <!-- System prompt only -->
@@ -1489,7 +1544,7 @@ bootstrapAi({
 ```typescript
 import type {
   IAiProvider, AiMessage, AiUsage, AiRequestOptions,
-  AiProviderRequest, AiStreamChunkResult, AiProviderOptions, AiProviderOptionsEntry,
+  AiProviderRequest, AiStreamChunkResult, AiStreamChunkError, AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError, AiAgentCoreValues, AiAgentValues,
   AiRole, AiToolCall, AiTool, AiToolChoice, AiToolCallDelta,
   AiContent, AiContentPart, AiContentTextPart, AiContentImagePart,
@@ -1593,6 +1648,21 @@ type AiProviderOptions = Record<string, AiProviderOptionsEntry>;   // keyed by p
 interface IAiProvider {
   readonly name?: string;   // the provider's key in AiProviderOptions
   // buildRequest / parseResponse / parseStreamChunk
+}
+
+// What parseStreamChunk returns for one SSE event.
+interface AiStreamChunkResult {
+  delta?: string;
+  usage?: Partial<AiUsage>;
+  toolCallDeltas?: AiToolCallDelta[];
+  finishReason?: AiFinishReason;
+  error?: AiStreamChunkError;   // the provider reported a failure inside the stream
+  done: boolean;                // the end-of-stream marker; a stream needs this or a finishReason
+}
+
+interface AiStreamChunkError {
+  type?: string;     // the provider's name for the failure ("overloaded_error", …)
+  message: string;
 }
 ```
 
@@ -1746,7 +1816,8 @@ The hint is intentionally permissive (no schema validation) so that new `cache_c
 - Auth: `x-goog-api-key: {api-key}`
 - Role translation: `assistant` → `model` on request; Gemini's `model` role is parsed back to `assistant` on response
 - System: extracted from messages and placed in top-level `systemInstruction.parts[].text`
-- Streaming: SSE with `data: {...}` JSON chunks; terminal chunk carries `candidates[0].finishReason` (e.g. `STOP`, `MAX_TOKENS`, `SAFETY`) and is signalled as `done`
+- Streaming: SSE with `data: {...}` JSON chunks; the chunk that ends the answer carries `candidates[0].finishReason` (e.g. `STOP`, `MAX_TOKENS`, `SAFETY`). There is no end marker: the stream is read until the server closes it, because a usage-only chunk can follow. An `{ "error": … }` chunk fails the `send()` (see [Failures inside a stream](#failures-inside-a-stream))
+- Blocked prompts: when the prompt itself is blocked there is no candidate, only `promptFeedback.blockReason`. It is reported as `finishReason` `"safety"` (`SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `IMAGE_SAFETY`) or `"other"` (anything else), with empty content, in streaming and non-streaming responses
 - Usage: `usageMetadata.promptTokenCount` / `candidatesTokenCount` / `totalTokenCount`; `cachedContentTokenCount` is reported as `usage.cacheReadTokens`
 - Multimodal: text + image input supported (see [Multimodal](#multimodal)). Images **must be `data:` URLs** — Gemini's `inlineData` takes inline base64 bytes, and http(s) URLs are not accepted by the API. Providing an http URL raises a synchronous error at `buildRequest` time with guidance to fetch+encode client-side. Audio/video parts are not yet exposed through `AiMessage`.
 - Tool calling: the provider preserves a server-supplied `functionCall.id` verbatim (Vertex AI / newer API versions use this to disambiguate parallel same-name calls) and echoes it back in `functionResponse.id`. When no id is present (public v1beta API), a synthetic `gemini:<name>:<counter>` id is used internally for in-memory correlation and never serialized to the wire.
@@ -1773,26 +1844,31 @@ A cross-cutting summary of how each failure class surfaces, consolidated from th
 
 | Channel | What reaches it |
 |---|---|
-| **Synchronous throw / promise rejection from `send()`** | Precondition violations the caller must fix: invalid `temperature` / `maxTokens` / `maxToolRoundtrips` / `provider`, empty or non-string/array `prompt`, `responseSchema` that is not a plain object, `responseSchema` + `tools` both set, Gemini + http(s) image URL. Also, in remote mode: the same validation raised by the **server's** `AiCore.send()` is re-thrown to match local-mode contract, and a `send()` argument that is not JSON data is rejected before sending (`code: "WC_BINDABLE_INVALID_JSON_VALUE"`, see [Values sent over the wire](#values-sent-over-the-wire-jsonvalue)), as is a call that finds the client and server on different protocol versions (`code: "WC_BINDABLE_PROTOCOL_ERROR"`). Wrap `send()` in `try / catch` to react. |
-| **`el.error` state + `ai-agent:error` event** | Failures that originate after the request is dispatched: provider HTTP 4xx/5xx, network failures, `maxToolRoundtrips` exceeded, remote WebSocket connect failure / drop, remote transport-layer failures during `send()` — including those of a `provider` ack it is waiting for, and removing the element (`code` `"WC_BINDABLE_TERMINAL_FAILURE"` / `"WC_BINDABLE_DISPOSED"` / `"WC_BINDABLE_PRE_SYNC_QUEUE_FULL"` / `"WC_BINDABLE_SYNC_TIMEOUT"` / `"WC_BINDABLE_TIMEOUT"` — see [Error surface](#error-surface)). Identical in local and remote mode. `send()` resolves to `null`; `loading` / `streaming` are reset. Bind `error` for UI — do **not** `try / catch`. |
-| **Tool message payload (`{ error: "<message>" }`)** | Handler throws and unknown tool names during the tool-use loop. The model sees the error in the next turn and typically recovers. `el.error` stays `null`; `send()` continues and resolves normally. Not directly observable from the caller — listen to `ai-agent:tool-call-completed` if you need UI hooks. |
+| **Synchronous throw / promise rejection from `send()`** | Precondition violations the caller must fix: invalid `temperature` / `maxTokens` / `maxToolRoundtrips` / `provider` (a `temperature` / `max-tokens` attribute that is not a number included), a missing `model`, empty or non-string/array `prompt`, `responseSchema` that is not a plain object, `responseSchema` + `tools` both set, Gemini + http(s) image URL. Also, in remote mode: the same validation raised by the **server's** `AiCore.send()` is re-thrown to match local-mode contract, and a `send()` argument that is not JSON data is rejected before sending (`code: "WC_BINDABLE_INVALID_JSON_VALUE"`, see [Values sent over the wire](#values-sent-over-the-wire-jsonvalue)), as is a call that finds the client and server on different protocol versions (`code: "WC_BINDABLE_PROTOCOL_ERROR"`). Wrap `send()` in `try / catch` to react. A `send()` started through `trigger` or a `data-aitarget` click has no caller to reject to: its rejection is put on `el.error` instead (next row). |
+| **`el.error` state + `ai-agent:error` event** | Failures that originate after the request is dispatched: provider HTTP 4xx/5xx, network failures, a failure reported inside the stream or a stream cut off before its end ([Failures inside a stream](#failures-inside-a-stream)), `maxToolRoundtrips` exceeded, remote WebSocket connect failure / drop, remote transport-layer failures during `send()` — including those of a `provider` ack it is waiting for, and removing the element (`code` `"WC_BINDABLE_TERMINAL_FAILURE"` / `"WC_BINDABLE_DISPOSED"` / `"WC_BINDABLE_PRE_SYNC_QUEUE_FULL"` / `"WC_BINDABLE_SYNC_TIMEOUT"` / `"WC_BINDABLE_TIMEOUT"` — see [Error surface](#error-surface)). Identical in local and remote mode. `send()` resolves to `null`; `loading` / `streaming` are reset. Bind `error` for UI — do **not** `try / catch`. Also here: a `send()` refused when it was started through `trigger` or a `data-aitarget` click. |
+| **Tool message payload (`{ error: "<message>" }`)** | Handler throws, handler results JSON cannot represent, arguments that are not valid JSON, unknown tool names and declared tools without a handler during the tool-use loop. The model sees the error in the next turn and typically recovers. `el.error` stays `null`; `send()` continues and resolves normally. Not directly observable from the caller — listen to `ai-agent:tool-call-completed` if you need UI hooks. |
 
 ### Per-failure reference
 
 | Failure | Channel | `send()` result | `messages` | `el.error` |
 |---|---|---|---|---|
-| Invalid `temperature` / `maxTokens` / `maxToolRoundtrips` / `provider` / `prompt` | Sync throw → Promise reject | rejects | unchanged | unchanged |
+| Invalid `temperature` / `maxTokens` / `maxToolRoundtrips` / `provider` / `prompt`, missing `model` | Sync throw → Promise reject | rejects | unchanged | unchanged |
+| Any of the rejections in this table, when the `send()` was started through `trigger` or a `data-aitarget` click | `el.error` | — (no caller) | unchanged | `Error` (the rejection) |
 | `responseSchema` not a plain object | Sync throw → Promise reject | rejects | unchanged | unchanged |
 | `responseSchema` + `tools` both set | Sync throw → Promise reject | rejects | unchanged | unchanged |
 | Gemini + http(s) image URL | Sync throw → Promise reject | rejects | unchanged | unchanged |
 | Tool handler throws | Tool message `{error}` | string (loop continues) | includes tool-error message | `null` |
-| Unknown tool name from model | Tool message `{error}` | string (loop continues) | includes tool-error message | `null` |
+| Tool handler returns a value JSON cannot represent (function, symbol, `BigInt`, cycle) | Tool message `{error}` | string (loop continues) | includes tool-error message | `null` |
+| Tool arguments that are not valid JSON (the handler is not called) | Tool message `{error}` | string (loop continues) | includes tool-error message | `null` |
+| Unknown tool name from model, or a declared tool with no handler | Tool message `{error}` | string (loop continues) | includes tool-error message | `null` |
 | `maxToolRoundtrips` exceeded | `el.error` | `null` | rolled back for this send() | `Error` |
 | Network failure, unparseable response, provider `buildRequest` throw | `el.error` | `null` | rolled back for this send() | `Error` (original `name` kept; in remote mode without the server's `stack`) |
 | Provider HTTP 4xx / 5xx | `el.error` | `null` | user turn rolled back | `AiHttpError` |
+| Provider reports an error inside the stream, after HTTP 200 | `el.error` | `null` | rolled back for this send() | `Error` named `AiStreamError` |
+| Stream closes before the provider reported the end of the answer | `el.error` | `null` | rolled back for this send() | `Error` named `AiStreamError` |
 | Non-`Error` thrown with numeric `status` + `statusText` (a `Response`, an HTTP-error class, …) | `el.error` | `null` | rolled back for this send() | `AiHttpError` (plain projection) |
 | Any other non-`Error` thrown value (a plain `{ code, message }`, a string, `Object.create(null)`, …) | `el.error` | `null` | rolled back for this send() | `Error` (an object's string `message` and `name` kept; otherwise `String(value)`, or `"<unstringifiable thrown value>"`) |
-| Abort (`abort()` or new `send()`) | Neither (control signal) | `null` | rolled back | `null` (**not set**) |
+| Abort (`abort()`, a new `send()`, or assigning `messages`) | Neither (control signal) | `null` | rolled back (an assignment leaves exactly the assigned history) | `null` (**not set**) |
 | Remote `abort()` while `send()` still waits for a `provider` ack (the call is never sent) | Neither (control signal) | `null` | unchanged | unchanged |
 | Element removed during `send()` — local mode | Neither (it aborts the request) | `null` | rolled back | `null` (**not set**) |
 | Element removed during `send()` — remote mode, wherever the call is: running on the server, queued before the initial sync, or still waiting for a `provider` ack | `el.error` (transport failure) | `null` | — (the synced state is dropped with the connection) | `Error` (`code: "WC_BINDABLE_DISPOSED"`) |
@@ -1809,6 +1885,32 @@ A cross-cutting summary of how each failure class surfaces, consolidated from th
 - **`try / catch`** around `send()` only if you're dispatching unvalidated options from UI, or you deploy in remote mode and want to distinguish server-side business errors (reject) from transport glitches (`el.error`, resolves `null`).
 - **Tool handler errors never reach your code.** They're scoped to the tool-use loop — the model sees them and recovers. If you need handler failures as a caller signal, either re-throw out of the loop yourself (by NOT using the built-in loop — invoke tools manually) or listen to `ai-agent:tool-call-completed` for observability.
 
+### Failures inside a stream
+
+A streaming request can fail after the provider has answered `200`. Both cases below end the `send()` the way an HTTP error does: it resolves to `null`, the messages of this `send()` are rolled back, and `error` holds an `Error` whose `name` is `"AiStreamError"`. `content` keeps the text that had arrived; it is not an answer and is not stored in `messages`.
+
+| Case | What arrived | `error.message` ends with |
+|---|---|---|
+| The provider reports an error in the stream | Anthropic's `event: error` (`overloaded_error`, …); an `{ "error": … }` chunk from OpenAI, Azure or Gemini; a custom provider's chunk with `error` | `The provider reported an error in the stream: <type>: <message>` |
+| The stream is cut off | The body closes with no end marker (`[DONE]`, `message_stop`) and no finish reason on any chunk: a proxy or gateway that gave up, a server that stopped | `The response stream ended before the provider reported the end of the answer.` |
+
+- **Either sign of an end is enough.** A `finish_reason` without `[DONE]` (some OpenAI-compatible servers) and `[DONE]` without a `finish_reason` are both complete streams. Gemini has no end marker; its finish reason is the sign.
+- **A broken connection is a network failure, as before**: `error` holds the `fetch` error (a `TypeError`).
+- **A tool call cut off mid-arguments is covered.** No handler runs and nothing is sent back to the model; the `send()` fails.
+- **Nothing is retried** (see [Retry and backoff](#retry-and-backoff)). Anthropic's in-stream `overloaded_error` is the same condition as an HTTP 529: retry it like one.
+- **A prompt Gemini blocks before producing a candidate is a refusal, not a cut-off stream.** `promptFeedback.blockReason` is reported as `finishReason` `"safety"` (or `"other"`), with empty content; see [Safety refusals are not errors](#safety-refusals-are-not-errors).
+
+Versions up to 0.6.0 resolved `send()` with whatever text had arrived and stored it as the assistant's answer, with `error` and `finishReason` both `null`.
+
+### When `error` changes
+
+- **`el.error` is the value of the last `ai-agent:error` event**, in local and remote mode, whether the error came from the request or from the element itself (a refused `provider`, a rejection reported for `trigger` or a click). Reading the property and binding the event give the same answer.
+- **A `send()` that starts resets `error` to `null`**, whatever it held. A `send()` refused by validation does not start, so it resets nothing.
+- **Correcting the `provider` attribute clears the error an invalid one had set**, and `send()` works again.
+- **An abort never sets it** and never clears it.
+
+Versions up to 0.6.0 kept an element-level error in `el.error` in local mode until `provider` was set again, while the events went on reporting `null` after the next successful `send()`.
+
 ### Safety refusals are not errors
 
 When a model declines to produce a response for policy reasons, the provider returns **HTTP 200** with the refusal text (or an empty body) as a normal assistant turn:
@@ -1817,7 +1919,7 @@ When a model declines to produce a response for policy reasons, the provider ret
 |---|---|
 | OpenAI / Azure | `choices[0].finish_reason` = `"content_filter"`; may also include a `refusal` field on the message |
 | Anthropic | `stop_reason` = `"refusal"` (Claude 3.5+) or refusal text in the content block |
-| Google (Gemini) | `candidates[0].finishReason` = `"SAFETY"` with `safetyRatings[]` attached |
+| Google (Gemini) | `candidates[0].finishReason` = `"SAFETY"` with `safetyRatings[]` attached; for a blocked prompt, `promptFeedback.blockReason` and no candidate |
 
 These **do not populate `el.error`** — the request succeeded. `content` holds the refusal text (or `""` on hard blocks), `messages` gets the refusal as an `{ role: "assistant", content: "...", finishReason: "safety" }` entry, `el.finishReason` becomes `"safety"`, and `send()` resolves normally. Branch the UI off `el.finishReason` (see [Reading why an answer ended](#reading-why-an-answer-ended)), or off `finishReason` on the stored assistant message:
 
@@ -1874,19 +1976,23 @@ It is a declared output (`ai-agent:finish-reason-changed`), so it binds like `us
   el.prompt = "...";
   el.trigger = true;   // reads el.prompt now
   ```
-  Writing `trigger = true` with an empty / unset `prompt` is a no-op — `AiCore.send()` rejects synchronously with `"prompt is required"`, the `trigger` setter swallows that rejection (trigger is a fire-and-forget command surface, not a promise), and the trigger flag flips back to `false`. `el.error` is **not** populated in that case because the validation happens before the state-setting path; the failure is observable only as "trigger cycled without content ever streaming." For cases where the prompt source is itself async (e.g. a promise chain), set `prompt` inside the async callback and then flip `trigger`, or call `el.send()` directly so the caller sees the rejection. In HTML attributes, order of `prompt` assignment vs. `trigger` depends on how the framework / binding applies the mapping; bind `prompt` through a JS property (rather than an attribute) so assignment order is under your control
+  Writing `trigger = true` with an empty / unset `prompt` sends nothing — `AiCore.send()` rejects synchronously with `"prompt is required"`, and the trigger flag flips back to `false`. `trigger` is a fire-and-forget command surface, not a promise, so the rejection has no caller to go to: it is put on `el.error` (with an `ai-agent:error` event), like any other refusal of a `send()` that `trigger` started. Every refused `trigger` reports, also while an earlier error is still showing, and the next `send()` that starts clears it (see [When `error` changes](#when-error-changes)). For cases where the prompt source is itself async (e.g. a promise chain), set `prompt` inside the async callback and then flip `trigger`, or call `el.send()` directly so the caller sees the rejection. In HTML attributes, order of `prompt` assignment vs. `trigger` depends on how the framework / binding applies the mapping; bind `prompt` through a JS property (rather than an attribute) so assignment order is under your control
+- `trigger` reads `true` while a `send()` it started is running, and falls back to `false` (with `ai-agent:trigger-changed`) when the last such `send()` has settled. Writing `true` twice starts two sends — the second aborts the first — and `trigger` stays `true` until the second is done. Writing `false` is ignored at all times: it does not abort; call `abort()` for that
 - `content` updates are batched via `requestAnimationFrame` — each rAF cycle emits at most one `ai-agent:content-changed` event, limiting DOM updates to ~60fps even under high-throughput streaming
 - on error, the user message is removed from history to keep it clean for retry
-- a new `send()` automatically aborts any in-flight request
+- a new `send()` automatically aborts any in-flight request, and so does assigning `messages`. An abort takes the aborted call's messages out of the history before it returns, and does not wait for the network or a tool handler
+- the provider and `providerOptions` of a `send()` are the ones set when it was called; changing them, or setting an invalid `provider`, does not touch a request already running
+- there is no built-in timeout: a `send()` runs until it completes, fails or is aborted (see [Retry and backoff](#retry-and-backoff))
+- a stream that reports an error, or closes before the provider reported its end, is a failed `send()` (`AiStreamError`), never a short answer (see [Failures inside a stream](#failures-inside-a-stream))
 - `messages` is both readable (output state) and writable (for history reset/restore)
 - `system` attribute takes priority over `<ai-message kind="system">`
 - Anthropic's `max_tokens` defaults to 4096 if not specified
-- Google (Gemini) uses distinct endpoints for streaming (`:streamGenerateContent?alt=sse`) vs non-streaming (`:generateContent`); the `assistant` role is translated to `model` on the wire; stream end is signalled by `candidates[0].finishReason` rather than a `[DONE]` sentinel; multimodal image input is accepted as `data:` URLs (http(s) URLs throw at `buildRequest`); a server-supplied `functionCall.id` is preserved verbatim for Vertex AI parallel-call disambiguation, with a synthetic `gemini:<name>:<counter>` id used internally as fallback and stripped before serialization
+- Google (Gemini) uses distinct endpoints for streaming (`:streamGenerateContent?alt=sse`) vs non-streaming (`:generateContent`); the `assistant` role is translated to `model` on the wire; there is no `[DONE]` sentinel: `candidates[0].finishReason` marks the answer as complete and the stream is read until the server closes it; multimodal image input is accepted as `data:` URLs (http(s) URLs throw at `buildRequest`); a server-supplied `functionCall.id` is preserved verbatim for Vertex AI parallel-call disambiguation, with a synthetic `gemini:<name>:<counter>` id used internally as fallback and stripped before serialization
 - tool use runs an auto-loop inside `AiCore.send()`: handlers execute in parallel via `Promise.all`, results are appended as `role: "tool"` messages, and the loop re-fetches until the model stops requesting tools or `maxToolRoundtrips` (default 10) is hit
-- handler errors and unknown tool names are captured into the tool message payload so the model can recover, instead of rejecting `send()` — only `maxToolRoundtrips` exhaustion and abort surface as terminal errors
+- handler errors, results JSON cannot represent, unparseable arguments and unknown tool names are captured into the tool message payload so the model can recover, instead of rejecting `send()` — only `maxToolRoundtrips` exhaustion and abort end the loop
 - `registerTool(name, handler)` provides a process-wide registry that `AiCore` consults when `tool.handler` is absent — this is how remote mode resolves handlers after the Shell strips functions from the wire payload
 - `responseSchema` constrains the final response to a JSON object: each provider gets the schema unchanged in its own field (OpenAI/Azure `response_format`, Google `responseSchema`, Anthropic `output_config.format`), and the JSON comes back as the answer text, streaming included. Mutually exclusive with `tools`.
-- `<ai-message kind="user|assistant">` children seed the initial `messages` history at `connectedCallback` for few-shot templates; `kind="system"` children continue to flow through `_collectSystem()` into `options.system` on each send. Seeding is skipped when `messages` was set programmatically before connect or in remote mode (server-owned state). The attribute is `kind`, not `role` (which collides with the W3C `HTMLElement.role` ARIA reflection).
+- `<ai-message kind="user|assistant">` children seed the initial `messages` history for few-shot templates, once per element and at the latest before the first `send()`; `kind="system"` children continue to flow through `_collectSystem()` into `options.system` on each send. Seeding is skipped once `messages` has been assigned (`[]` and a state store's initial value included) and in remote mode (server-owned state). The attribute is `kind`, not `role` (which collides with the W3C `HTMLElement.role` ARIA reflection).
 - multimodal input widens `AiMessage.content` from `string` to `string | AiContentPart[]`; only `user` messages carry mixed parts on the wire (assistant/system/tool with array content are flattened to concatenated text). Google (Gemini) accepts only `data:` URLs for images — http(s) URLs throw at `buildRequest` with a clear message, rather than letting the API return a cryptic 400.
 - stored assistant messages carry a normalized `finishReason` (`"stop" | "length" | "tool_use" | "safety" | "other"`) — providers map their native `finish_reason` / `stop_reason` / `finishReason` vocabularies into this union; unknown values collapse to `"other"` so the field stays forward-compatible. Safety refusals reach the consumer through this field, not through `el.error` (see [Error contract §Safety refusals](#safety-refusals-are-not-errors))
 - `AiMessage.providerHints` is a namespaced passthrough for provider-specific wire fields (Anthropic prompt caching via `providerHints.anthropic.cacheControl`; see [Provider details §Provider hints](#provider-hints)). Other providers silently ignore unknown namespaces, so the same history is safe to flow through any provider without per-site shaping

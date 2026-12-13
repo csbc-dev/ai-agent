@@ -5,6 +5,7 @@ import {
 } from "../types.js";
 import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptions.js";
 import { flattenContentToText, parseDataUrl } from "./contentHelpers.js";
+import { toStreamChunkError } from "./streamError.js";
 
 const DEFAULT_MAX_TOKENS = 4096;
 
@@ -378,6 +379,16 @@ export class AnthropicProvider implements IAiProvider {
     try {
       const parsed = JSON.parse(data);
 
+      // A failure after the 200 was sent (an overload, most often) arrives
+      // as an `error` event, and nothing follows it:
+      //   event: error
+      //   data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+      // Reported as `error`, so AiCore fails the send() instead of
+      // resolving it with the text streamed so far.
+      if (parsed.type === "error" || event === "error") {
+        return { error: toStreamChunkError(parsed.error ?? parsed), done: true };
+      }
+
       if (parsed.type === "content_block_delta" && parsed.delta?.type === "text_delta") {
         return { delta: parsed.delta.text, done: false };
       }
@@ -450,6 +461,9 @@ export class AnthropicProvider implements IAiProvider {
 
       return null;
     } catch (error) {
+      // An `error` event is the provider reporting a failure even when its
+      // data cannot be read as the documented JSON.
+      if (event === "error") return { error: toStreamChunkError(data), done: true };
       warnStreamParseFailure("anthropic", event, data, error);
       return null;
     }

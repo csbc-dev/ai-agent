@@ -147,7 +147,7 @@ describe("AiCore", () => {
 
     it("ストリームが空行なしで閉じてもtrailingイベントを処理できる", async () => {
       fetchSpy.mockResolvedValueOnce(createMockStreamResponse([
-        'data: {"choices":[{"delta":{"content":"tail"}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}',
+        'data: {"choices":[{"delta":{"content":"tail"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}',
       ]));
 
       const core = new AiCore();
@@ -160,7 +160,7 @@ describe("AiCore", () => {
       expect(core.usage).toEqual({ promptTokens: 1, completionTokens: 2, totalTokens: 3 });
       expect(core.messages).toEqual([
         { role: "user", content: "Hi" },
-        { role: "assistant", content: "tail" },
+        { role: "assistant", content: "tail", finishReason: "stop" },
       ]);
     });
 
@@ -189,7 +189,7 @@ describe("AiCore", () => {
       const parseStreamChunk = vi.fn(() => ({
         delta: "TAIL",
         usage: { promptTokens: 3, completionTokens: 4 },
-        done: false,
+        done: true,
       }));
       const core = new AiCore();
       core.provider = {
@@ -903,19 +903,18 @@ describe("AiCore", () => {
       else delete (document as any).hidden;
     });
 
-    it("古いストリームはflushせずに早期終了する", async () => {
+    it("中断済みのsendのストリームは読まずにAbortErrorで抜け、contentを更新しない", async () => {
       const core = new AiCore();
       const coreAny = core as any;
       const contents: string[] = [];
       const encoder = new TextEncoder();
       const staleAbortController = new AbortController();
+      staleAbortController.abort();
 
       core.provider = "openai";
       core.addEventListener("ai-agent:content-changed", (e: Event) => {
         contents.push((e as CustomEvent).detail);
       });
-
-      coreAny._abortController = new AbortController();
 
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
@@ -925,30 +924,38 @@ describe("AiCore", () => {
         }
       });
 
-      const result = await coreAny._processStream(body, staleAbortController);
+      await expect(coreAny._processStream(body, {
+        signal: staleAbortController.signal,
+        provider: core.provider,
+        providerOptions: null,
+      })).rejects.toMatchObject({ name: "AbortError" });
 
-      // stale なストリームは null を返す
-      expect(result).toBeNull();
       expect(contents).toEqual([]);
+      expect(core.content).toBe("");
     });
 
-    it("空のストリームでも正常終了できる", async () => {
+    it("終了の合図（[DONE]）だけのストリームは空の応答として正常終了する", async () => {
       const core = new AiCore();
       const coreAny = core as any;
       const abortController = new AbortController();
+      const encoder = new TextEncoder();
 
       core.provider = "openai";
-      coreAny._abortController = abortController;
 
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
+          controller.enqueue(encoder.encode(sseData("[DONE]")));
           controller.close();
         }
       });
 
-      const result = await coreAny._processStream(body, abortController);
+      const result = await coreAny._processStream(body, {
+        signal: abortController.signal,
+        provider: core.provider,
+        providerOptions: null,
+      });
 
-      // _processStream now returns a TurnResult object; _doSend pushes the
+      // _processStream returns a TurnResult object; _doSend pushes the
       // assistant message and clears loading. A direct _processStream call
       // only settles streaming state.
       expect(result).toEqual({ content: "", toolCalls: undefined, usage: undefined });
@@ -982,8 +989,6 @@ describe("AiCore", () => {
           .mockReturnValueOnce(null)
           .mockReturnValueOnce({ done: true }),
       };
-      coreAny._abortController = abortController;
-
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(encoder.encode("event: ignored\ndata: noop\n\n"));
@@ -992,7 +997,11 @@ describe("AiCore", () => {
         }
       });
 
-      const result = await coreAny._processStream(body, abortController);
+      const result = await coreAny._processStream(body, {
+        signal: abortController.signal,
+        provider: core.provider,
+        providerOptions: null,
+      });
 
       // _processStream returns a TurnResult; message-pushing now happens in _doSend.
       expect(result).toEqual({ content: "", toolCalls: undefined, usage: undefined });
@@ -1034,16 +1043,21 @@ describe("AiCore", () => {
     });
 
     it("trailingイベントのparse結果がnullなら無視する", async () => {
-      fetchSpy.mockResolvedValueOnce(createMockStreamResponse(["data: trailing"]));
+      // 1 回の read に、終了の合図と、空行で閉じていない末尾のイベントが入る。
+      fetchSpy.mockResolvedValueOnce(createMockStreamResponse(["data: end\n\ndata: trailing"]));
 
       const core = new AiCore();
+      const parseStreamChunk = vi.fn((_event: string | undefined, data: string) => (
+        data === "end" ? { done: true } : null
+      ));
       core.provider = {
         buildRequest: () => ({ url: "https://example.test", headers: {}, body: "{}" }),
         parseResponse: vi.fn(),
-        parseStreamChunk: vi.fn(() => null),
+        parseStreamChunk,
       };
 
       await expect(core.send("Hi", { model: "custom" })).resolves.toBe("");
+      expect(parseStreamChunk).toHaveBeenCalledWith(undefined, "trailing");
       expect(core.messages).toEqual([
         { role: "user", content: "Hi" },
         { role: "assistant", content: "" },
@@ -1079,7 +1093,7 @@ describe("AiCore", () => {
       const parseStreamChunk = vi.fn(() => ({
         delta: "remain",
         usage: { promptTokens: 2, completionTokens: 3 },
-        done: false,
+        done: true,
       }));
       core.provider = {
         buildRequest: () => ({ url: "https://example.test", headers: {}, body: "{}" }),
@@ -1123,7 +1137,7 @@ describe("AiCore", () => {
         text: () => Promise.reject(new Error("streaming")),
       } as unknown as Response);
 
-      const parseStreamChunk = vi.fn(() => ({ done: false }));
+      const parseStreamChunk = vi.fn(() => ({ done: true }));
       const core = new AiCore();
       core.provider = {
         buildRequest: () => ({ url: "https://example.test", headers: {}, body: "{}" }),
@@ -1148,7 +1162,7 @@ describe("AiCore", () => {
       class FakeTextDecoder {
         decode(_value?: Uint8Array, options?: { stream?: boolean }): string {
           if (options?.stream) return "";
-          return "data: remain\n\n";
+          return "data: end\n\ndata: remain\n\n";
         }
       }
 
@@ -1167,7 +1181,9 @@ describe("AiCore", () => {
         text: () => Promise.reject(new Error("streaming")),
       } as unknown as Response);
 
-      const parseStreamChunk = vi.fn(() => null);
+      const parseStreamChunk = vi.fn((_event: string | undefined, data: string) => (
+        data === "end" ? { done: true } : null
+      ));
       const core = new AiCore();
       core.provider = {
         buildRequest: () => ({ url: "https://example.test", headers: {}, body: "{}" }),
@@ -2189,7 +2205,7 @@ describe("AiCore", () => {
           // 正規の空行付きチャンク
           controller.enqueue(encoder.encode(sseData('{"choices":[{"delta":{"content":"Hello"}}]}')));
           // 末尾の空行なしで閉じるチャンク（\n のみ、\n\n ではない）
-          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":" world"}}]}\n'));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}]}\n'));
           controller.close();
         },
       });
@@ -2213,7 +2229,7 @@ describe("AiCore", () => {
         start(controller) {
           controller.enqueue(encoder.encode(sseData('{"choices":[{"delta":{"content":"Hi"}}]}')));
           // usageチャンクが空行なしで閉じる
-          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n'));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n'));
           controller.close();
         },
       });
@@ -2807,6 +2823,60 @@ describe("AiCore", () => {
       expect(core.usage).toEqual({ promptTokens: 12, completionTokens: 7, totalTokens: 19 });
       expect(core.loading).toBe(false);
       expect(core.error).toBeNull();
+    });
+
+    it.each([
+      ["関数", () => () => 1],
+      ["シンボル", () => Symbol("x")],
+      ["toJSON() が undefined を返すオブジェクト", () => ({ toJSON: () => undefined })],
+    ])("handlerがJSONで表せない値（%s）を返したら、失敗した呼び出しとして{error}をモデルへ返し、ループは続く", async (_label, value) => {
+      fetchSpy
+        .mockResolvedValueOnce(toolCallResponse("call_1", "odd", {}))
+        .mockResolvedValueOnce(finalResponse("recovered"));
+      const completed: any[] = [];
+
+      const core = new AiCore();
+      core.provider = "openai";
+      core.addEventListener("ai-agent:tool-call-completed", (e) => completed.push((e as CustomEvent).detail));
+      const result = await core.send("run", {
+        model: "gpt-4o",
+        stream: false,
+        tools: [{ name: "odd", description: "", parameters: { type: "object" }, handler: async () => value() }],
+      });
+
+      // 以前は、content が文字列でない tool メッセージが履歴に入り、次の要求が壊れた
+      // （JSON.stringify が undefined を返す値）。
+      const expected = 'Tool "odd" returned a value that JSON cannot represent.';
+      expect(result).toBe("recovered");
+      expect(core.messages[2]).toEqual({
+        role: "tool",
+        content: JSON.stringify({ error: expected }),
+        toolCallId: "call_1",
+      });
+      expect(completed).toEqual([expect.objectContaining({ error: expected })]);
+      expect(core.error).toBeNull();
+      const body = JSON.parse((fetchSpy.mock.calls[1][1] as RequestInit).body as string);
+      expect(body.messages[2]).toEqual({
+        role: "tool",
+        content: JSON.stringify({ error: expected }),
+        tool_call_id: "call_1",
+      });
+    });
+
+    it("handlerがundefined / nullを返したら、これまでどおり\"null\"がモデルへ返る", async () => {
+      fetchSpy
+        .mockResolvedValueOnce(toolCallResponse("call_1", "noop", {}))
+        .mockResolvedValueOnce(finalResponse("done"));
+
+      const core = new AiCore();
+      core.provider = "openai";
+      await core.send("run", {
+        model: "gpt-4o",
+        stream: false,
+        tools: [{ name: "noop", description: "", parameters: { type: "object" }, handler: async () => undefined }],
+      });
+
+      expect(core.messages[2]).toEqual({ role: "tool", content: "null", toolCallId: "call_1" });
     });
 
     it("複数のtool callを並列実行する", async () => {

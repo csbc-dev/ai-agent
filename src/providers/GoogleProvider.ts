@@ -5,6 +5,7 @@ import {
 } from "../types.js";
 import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptions.js";
 import { flattenContentToText, parseDataUrl } from "./contentHelpers.js";
+import { toStreamChunkError } from "./streamError.js";
 
 // Synthetic id prefix for Gemini tool calls (Gemini's API does not supply ids;
 // we encode the function name in the id so the next turn can reconstruct the
@@ -207,19 +208,27 @@ export class GoogleProvider implements IAiProvider {
     const content = this._extractText(parts);
     const toolCalls = this._extractToolCalls(parts);
     const usage = data?.usageMetadata ? this._parseUsage(data.usageMetadata) : undefined;
-    const finishReason = this._normalizeFinishReason(candidate?.finishReason);
+    const finishReason = this._normalizeFinishReason(candidate?.finishReason)
+      ?? this._normalizeBlockReason(data?.promptFeedback?.blockReason);
     return { content, toolCalls, usage, finishReason };
   }
 
   parseStreamChunk(event: string | undefined, data: string): AiStreamChunkResult | null {
     try {
       const parsed = JSON.parse(data);
+      // A failure after the 200 was sent arrives as a chunk that holds
+      // `error` in place of `candidates`:
+      //   data: {"error":{"code":503,"message":"…","status":"UNAVAILABLE"}}
+      // Reported as `error`, so AiCore fails the send() instead of
+      // resolving it with the text streamed so far.
+      if (parsed?.error) return { error: toStreamChunkError(parsed.error), done: true };
       const candidate = parsed?.candidates?.[0];
       const parts = candidate?.content?.parts;
       const delta = this._extractText(parts) || undefined;
       const usage = parsed?.usageMetadata ? this._parseUsage(parsed.usageMetadata) : undefined;
       const toolCallDeltas = this._extractStreamToolCallDeltas(parts);
-      const finishReason = this._normalizeFinishReason(candidate?.finishReason);
+      const finishReason = this._normalizeFinishReason(candidate?.finishReason)
+        ?? this._normalizeBlockReason(parsed?.promptFeedback?.blockReason);
       // Gemini has no definitive end-of-stream sentinel comparable to
       // OpenAI `[DONE]` or Anthropic `message_stop`: `finishReason` marks
       // the end of the *content turn* but `usageMetadata` is emitted in a
@@ -263,6 +272,31 @@ export class GoogleProvider implements IAiProvider {
         // unknown / future values fall through — consumers can still read
         // `messages[*].finishReason === "other"` to distinguish an
         // unclassifiable stop from a clean `"stop"`.
+        return "other";
+    }
+  }
+
+  /**
+   * The finish reason of a prompt Gemini blocked before generating anything.
+   * Such a response has no candidate, so no `finishReason`; the block is
+   * reported as `promptFeedback.blockReason` instead (`SAFETY`, `BLOCKLIST`,
+   * `PROHIBITED_CONTENT`, `IMAGE_SAFETY`, `OTHER`). It is a refusal like the
+   * ones `_normalizeFinishReason` maps to `"safety"`, with empty content.
+   *
+   * Without this a blocked prompt has no finish reason at all, and a stream
+   * with neither a finish reason nor an end marker counts as cut off: AiCore
+   * would report the refusal as a broken stream.
+   */
+  private _normalizeBlockReason(raw: unknown): AiFinishReason | undefined {
+    if (typeof raw !== "string" || !raw) return undefined;
+    switch (raw) {
+      case "SAFETY":
+      case "BLOCKLIST":
+      case "PROHIBITED_CONTENT":
+      case "IMAGE_SAFETY":
+        return "safety";
+      default:
+        // OTHER, BLOCK_REASON_UNSPECIFIED, and any future value.
         return "other";
     }
   }

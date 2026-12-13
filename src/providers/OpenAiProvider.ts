@@ -5,6 +5,7 @@ import {
 } from "../types.js";
 import { validateRequestOptions, normalizeBaseUrl } from "./validateRequestOptions.js";
 import { flattenContentToText } from "./contentHelpers.js";
+import { toStreamChunkError } from "./streamError.js";
 
 export class OpenAiProvider implements IAiProvider {
   // Typed as `string`: AzureOpenAiProvider overrides it.
@@ -186,6 +187,12 @@ export class OpenAiProvider implements IAiProvider {
 
     try {
       const parsed = JSON.parse(data);
+      // A failure after the 200 was sent arrives as a chunk that holds
+      // `error` in place of `choices`:
+      //   data: {"error":{"message":"…","type":"server_error","code":null}}
+      // Reported as `error`, so AiCore fails the send() instead of
+      // resolving it with the text streamed so far.
+      if (parsed.error) return { error: toStreamChunkError(parsed.error), done: true };
       const choice = parsed.choices?.[0];
       const delta = choice?.delta?.content || undefined;
       const usage = parsed.usage ? this._parseUsage(parsed.usage) : undefined;

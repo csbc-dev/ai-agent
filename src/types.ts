@@ -319,6 +319,19 @@ export interface AiToolCallDelta {
   argumentsDelta?: string;
 }
 
+/**
+ * A failure the provider reported inside a stream it had answered with HTTP
+ * 200 (Anthropic's `event: error`, an `{ "error": … }` chunk from OpenAI or
+ * Gemini). See `AiStreamChunkResult.error`.
+ */
+export interface AiStreamChunkError {
+  // The provider's name for the kind of failure, when it gives one
+  // (Anthropic `overloaded_error`, OpenAI `server_error`, Gemini
+  // `UNAVAILABLE`).
+  type?: string;
+  message: string;
+}
+
 export interface AiStreamChunkResult {
   delta?: string;
   usage?: Partial<AiUsage>;
@@ -332,6 +345,16 @@ export interface AiStreamChunkResult {
   // shortly before a separate usage-only chunk (Gemini). AiCore keeps the
   // *last* non-undefined value seen across the turn.
   finishReason?: AiFinishReason;
+  // Set when this chunk is the provider reporting that the request failed
+  // after the 200 was sent. AiCore then ends the send() as a failure: `error`
+  // becomes an `AiStreamError` naming `type` and `message`, the history is
+  // rolled back, and send() resolves to null. A provider that never sets it
+  // behaves as before.
+  error?: AiStreamChunkError;
+  // True on the provider's end-of-stream marker (OpenAI `[DONE]`, Anthropic
+  // `message_stop`). A stream that closes with neither `done: true` nor a
+  // `finishReason` on any chunk counts as cut off, and the send() fails: a
+  // custom provider must report at least one of the two.
   done: boolean;
 }
 

@@ -6,7 +6,7 @@ import {
   AiProviderOptions, AiProviderRequest,
 } from "../types.js";
 import { assertKnownContentParts } from "../providers/contentHelpers.js";
-import { SseParser } from "../streaming/SseParser.js";
+import { SseParser, type SseEvent } from "../streaming/SseParser.js";
 import { OpenAiProvider } from "../providers/OpenAiProvider.js";
 import { AnthropicProvider } from "../providers/AnthropicProvider.js";
 import { AzureOpenAiProvider } from "../providers/AzureOpenAiProvider.js";
@@ -55,6 +55,16 @@ interface TurnResult {
   toolCalls?: AiToolCall[];
   usage?: AiUsage;
   finishReason?: AiFinishReason;
+}
+
+/**
+ * What one `send()` carries through its provider calls: its abort signal,
+ * and the provider and provider options it started with.
+ */
+interface SendCall {
+  signal: AbortSignal;
+  provider: IAiProvider;
+  providerOptions: AiProviderOptions | null;
 }
 
 /**
@@ -224,7 +234,84 @@ function isAbortError(e: unknown): boolean {
   }
 }
 
+/**
+ * The `AbortError` an aborted `send()` unwinds with — the name `fetch` gives
+ * its own, so `_doSend`'s catch treats both alike.
+ */
+function abortError(): Error {
+  const error = new Error("The send() was aborted.");
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * `promise`, unless `signal` aborts first: then an `AbortError`, at once and
+ * whatever `promise` does later.
+ *
+ * `_doSend` awaits everything through this, so abort() ends a send()
+ * without depending on the awaited thing to notice the abort: a tool handler
+ * takes no signal at all, and a `fetch` replacement or a response body may
+ * not honor the one it is given. The abort listener is removed when
+ * `promise` settles, so a long stream does not pile them up on the signal.
+ */
+function untilAborted<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    if (signal.aborted) {
+      // Still observe `promise`: its rejection must not go unhandled.
+      promise.catch(() => {});
+      reject(abortError());
+      return;
+    }
+    const onAbort = (): void => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * The failure of a stream the provider answered with HTTP 200: an error it
+ * reported inside the stream, or a stream that closed before the answer
+ * ended. Named `AiStreamError` so a consumer can tell it from a network
+ * failure by `error.name`.
+ */
+function streamError(message: string): Error {
+  const error = new Error(`[@csbc-dev/ai-agent] ${message}`);
+  error.name = "AiStreamError";
+  return error;
+}
+
 type AiCoreError = AiHttpError | AiSerializedError | null;
+
+/**
+ * How many times each Core has reported `error`: every `_setError` call, the
+ * `null` at the start of a `send()` included.
+ */
+const errorReports = new WeakMap<object, number>();
+
+/**
+ * The number of times `core` has reported `error` so far.
+ *
+ * Internal (not exported from the package): a local `<ai-agent>` keeps
+ * errors of its own next to the Core's (a refused `provider`, a `send()` that
+ * `trigger` saw rejected). The Core dispatches `ai-agent:error` on the
+ * element directly, so the element gets no callback in which to drop its own
+ * error when the Core reports a newer one. It compares this count instead:
+ * its own error is what `el.error` shows until the count moves. The count
+ * moves before the event is dispatched, so every listener of that event
+ * already reads the reported value from `el.error`.
+ */
+export function errorReportCount(core: object): number {
+  return errorReports.get(core) ?? 0;
+}
 
 // Accumulator for streamed tool call fragments keyed by provider-reported index.
 interface ToolCallAccumulator {
@@ -279,6 +366,13 @@ export class AiCore extends EventTarget {
   /** Normalized (validated, frozen) copy; see `providerOptions`. */
   private _providerOptions: AiProviderOptions | null = null;
   private _abortController: AbortController | null = null;
+  /**
+   * Takes the messages of the `send()` in flight out of the history (its
+   * `rollback`). `abort()` calls it, so the history is clean as soon as
+   * `abort()` returns — a new `send()` builds its request in that same
+   * synchronous stretch, long before the aborted call's own `catch` runs.
+   */
+  private _rollbackInFlight: (() => void) | null = null;
   private _flushScheduled: boolean = false;
   // Holds either a requestAnimationFrame handle or a setTimeout handle from the
   // non-browser fallback in `_scheduleFlush`. `null` means "no pending flush".
@@ -356,7 +450,16 @@ export class AiCore extends EventTarget {
 
   set messages(value: AiMessage[]) {
     validateMessages(value);
-    this._messages = value.map(cloneMessage);
+    const next = value.map(cloneMessage);
+    // Replacing the history ends a send() in flight, as a new send() does.
+    // Left running, it would add its answer to a history it was not asked
+    // about (`messages = []` then ends as `[assistant]`), and it could no
+    // longer take its own messages back out: the rollback finds them by
+    // identity, and the copies stored here are other objects. The aborted
+    // send() resolves to null and adds nothing. A refused value (the
+    // validation above) aborts nothing.
+    this._abortController?.abort();
+    this._messages = next;
     this._emitMessages();
   }
 
@@ -436,10 +539,13 @@ export class AiCore extends EventTarget {
     this._providerOptions = normalizeProviderOptions(value);
   }
 
-  /** The provider's request with the current provider's `providerOptions` entry added. */
-  private _withProviderOptions(request: AiProviderRequest): AiProviderRequest {
-    const all = this._providerOptions;
-    const name = this._provider!.name;
+  /** `request`, built by `provider`, with that provider's entry of `all` added. */
+  private _withProviderOptions(
+    request: AiProviderRequest,
+    provider: IAiProvider,
+    all: AiProviderOptions | null,
+  ): AiProviderRequest {
+    const name = provider.name;
     if (all === null || typeof name !== "string") return request;
     if (!Object.prototype.hasOwnProperty.call(all, name)) return request;
     return applyProviderOptions(request, all[name], name);
@@ -528,6 +634,8 @@ export class AiCore extends EventTarget {
     // wire). Set before the dispatch so an `ai-agent:error` listener can
     // already read it, and cleared together with `error`.
     this._errorSource = toOriginalError(error, narrowed);
+    // Counted before the dispatch; see errorReportCount.
+    errorReports.set(this, errorReportCount(this) + 1);
     this._target.dispatchEvent(new CustomEvent("ai-agent:error", {
       detail: this._error,
       bubbles: true,
@@ -577,12 +685,31 @@ export class AiCore extends EventTarget {
     }
   }
 
+  /**
+   * Dispatches the `content` a pending flush would have dispatched, now. An
+   * aborted or failed send() keeps the partial text in `content`; without
+   * this the deltas since the last frame would never get an event, and a
+   * binding would show an older text than the property holds.
+   */
+  private _flushContentNow(): void {
+    if (!this._flushScheduled) return;
+    this._cancelFlush();
+    this._setContent(this._content);
+  }
+
   // --- Public API ---
 
   abort(): void {
     if (this._abortController) {
       this._abortController.abort();
       // Keep the reference until _doSend finally clears it under the isCurrent guard.
+      //
+      // The aborted send() takes its messages out of the history in its own
+      // `catch`, which runs later. Take them out here already: `messages`
+      // must be clean when abort() returns, because a new send() (which
+      // calls abort() first) reads the history for its request before
+      // anything asynchronous can run. The later rollback finds nothing.
+      this._rollbackInFlight?.();
     }
   }
 
@@ -629,11 +756,32 @@ export class AiCore extends EventTarget {
   // --- Internal ---
 
   private async _doSend(prompt: string | AiContentPart[], options: AiRequestOptions): Promise<string | null> {
+    // Ends the send() in flight and takes its messages out of the history
+    // (see abort()), so the request built below holds this prompt only.
     this.abort();
     const abortController = new AbortController();
     this._abortController = abortController;
     const { signal } = abortController;
+    // False once a newer send() has taken over. An abort() alone leaves it
+    // true: this call then still owns `loading` / `streaming` and resets them.
     const isCurrent = () => this._abortController === abortController;
+    // Checked after every await. A send() whose signal is aborted adds
+    // nothing more and reports nothing: it unwinds through the catch below,
+    // whatever the awaited call returned. Without the check, an answer that
+    // was already read when abort() ran would still be stored — next to a
+    // user message abort() has already taken out.
+    const throwIfAborted = (): void => {
+      if (signal.aborted) throw abortError();
+    };
+    // The provider and its options as they are now. A change made while this
+    // send() runs applies from the next send(): the answer to a request is
+    // read by the provider that built it, and every round of a tool loop
+    // gets the same extra fields.
+    const sendCall: SendCall = {
+      signal,
+      provider: this._provider!,
+      providerOptions: this._providerOptions,
+    };
 
     this._setLoading(true);
     this._setStreaming(false);
@@ -667,6 +815,7 @@ export class AiCore extends EventTarget {
       }
       if (mutated) this._emitMessages();
     };
+    this._rollbackInFlight = rollback;
 
     pushMessage({ role: "user", content: prompt });
 
@@ -720,20 +869,14 @@ export class AiCore extends EventTarget {
         const turn = await this._fetchTurn(
           apiMessages,
           roundtrips === 0 ? effectiveOptions : followUpOptions,
-          abortController,
+          sendCall,
         );
+        throwIfAborted();
         if (turn === null) {
-          // HTTP error (error state set by _fetchTurn) or concurrent abort.
+          // HTTP error; _fetchTurn has set the error state.
           rollback();
-          if (isCurrent()) {
-            this._setStreaming(false);
-            this._setLoading(false);
-          }
-          return null;
-        }
-
-        if (!isCurrent()) {
-          rollback();
+          this._setStreaming(false);
+          this._setLoading(false);
           return null;
         }
 
@@ -789,7 +932,14 @@ export class AiCore extends EventTarget {
         // Execute all tool calls in parallel. Individual handler errors are
         // captured into the tool message payload so the model can recover;
         // only non-recoverable failures (abort) bubble out.
-        const toolResults = await Promise.all(turn.toolCalls!.map(async (call) => {
+        //
+        // Awaited through untilAborted: a handler takes no signal, so
+        // awaiting it alone would hold an aborted send() — `loading` true,
+        // its messages in the history — for as long as the handler runs. A
+        // handler that returns after the abort still dispatches its
+        // `ai-agent:tool-call-completed` (every `requested` gets one); its
+        // result goes nowhere.
+        const toolResults = await untilAborted(Promise.all(turn.toolCalls!.map(async (call) => {
           this._target.dispatchEvent(new CustomEvent("ai-agent:tool-call-requested", {
             detail: { toolCall: { ...call } },
             bubbles: true,
@@ -833,6 +983,14 @@ export class AiCore extends EventTarget {
             const args = call.arguments ? JSON.parse(call.arguments) : {};
             const result = await handler!(args);
             const content = typeof result === "string" ? result : JSON.stringify(result ?? null);
+            if (typeof content !== "string") {
+              // JSON.stringify returns undefined, not text, for a function, a
+              // symbol, and an object whose toJSON() returns undefined. Such
+              // a result is a failed call, like one JSON.stringify throws on
+              // (a BigInt, a cycle): the model gets `{ error }`. Stored as
+              // the tool message it would end the whole send().
+              throw new Error(`Tool "${call.name}" returned a value that JSON cannot represent.`);
+            }
             this._target.dispatchEvent(new CustomEvent("ai-agent:tool-call-completed", {
               detail: { toolCall: { ...call }, result },
               bubbles: true,
@@ -848,16 +1006,8 @@ export class AiCore extends EventTarget {
             }));
             return { toolCallId: call.id, content: JSON.stringify({ error: message }) };
           }
-        }));
-
-        if (!isCurrent() || signal.aborted) {
-          rollback();
-          if (isCurrent()) {
-            this._setLoading(false);
-            this._setStreaming(false);
-          }
-          return null;
-        }
+        })), signal);
+        throwIfAborted();
 
         for (const r of toolResults) {
           pushMessage({ role: "tool", content: r.content, toolCallId: r.toolCallId });
@@ -865,17 +1015,14 @@ export class AiCore extends EventTarget {
         // Loop continues: next turn will include these tool messages in history.
       }
     } catch (e: unknown) {
-      if (isAbortError(e)) {
-        rollback();
-        if (isCurrent()) {
-          this._setStreaming(false);
-          this._setLoading(false);
-        }
-        return null;
-      }
       rollback();
       if (isCurrent()) {
-        this._setError(e);
+        // `content` keeps the partial text; make its last event say so too.
+        this._flushContentNow();
+        // An abort is not a failure, and it wins over whatever the aborted
+        // call ended with (an error body that had just been read, a stream
+        // that broke off because of the abort): `error` is not set.
+        if (!signal.aborted && !isAbortError(e)) this._setError(e);
         this._setStreaming(false);
         this._setLoading(false);
       }
@@ -883,6 +1030,7 @@ export class AiCore extends EventTarget {
     } finally {
       if (isCurrent()) {
         this._abortController = null;
+        this._rollbackInFlight = null;
         this._cancelFlush();
       }
     }
@@ -891,30 +1039,33 @@ export class AiCore extends EventTarget {
   private async _fetchTurn(
     apiMessages: AiMessage[],
     options: AiRequestOptions,
-    abortController: AbortController,
+    sendCall: SendCall,
   ): Promise<TurnResult | null> {
-    const { signal } = abortController;
-    const isCurrent = () => this._abortController === abortController;
+    const { signal, provider, providerOptions } = sendCall;
 
-    const request = this._withProviderOptions(this._provider!.buildRequest(apiMessages, options));
-    const response = await globalThis.fetch(request.url, {
+    // Every await goes through untilAborted. A real `fetch` rejects on an
+    // abort by itself; a replacement or a mock may not, and a response that
+    // had already arrived when abort() ran would otherwise still be used.
+    const request = this._withProviderOptions(provider.buildRequest(apiMessages, options), provider, providerOptions);
+    const response = await untilAborted(globalThis.fetch(request.url, {
       method: "POST",
       headers: request.headers,
       body: request.body,
       signal,
-    });
+    }), signal);
 
     if (!response.ok) {
-      const errorBody = await response.text().catch(() => "");
-      if (isCurrent()) {
-        const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
-        this._setError({
-          status: response.status,
-          statusText: response.statusText,
-          body: errorBody,
-          ...(retryAfter !== undefined ? { retryAfter } : {}),
-        });
-      }
+      // An abort while the error body is read ends as an abort, not as this
+      // HTTP error (with an empty body, because the read was cut off).
+      const errorBody = await untilAborted(response.text().catch(() => ""), signal);
+      if (signal.aborted) throw abortError();
+      const retryAfter = parseRetryAfter(response.headers.get("retry-after"));
+      this._setError({
+        status: response.status,
+        statusText: response.statusText,
+        body: errorBody,
+        ...(retryAfter !== undefined ? { retryAfter } : {}),
+      });
       // Null signals "failure observed + state already handled" to _doSend.
       return null;
     }
@@ -924,12 +1075,12 @@ export class AiCore extends EventTarget {
     const shouldStream = (options.stream !== false) && isEventStream && response.body;
 
     if (shouldStream) {
-      return await this._processStream(response.body!, abortController);
+      return await this._processStream(response.body!, sendCall);
     }
 
-    const data = await response.json();
-    const parsed = this._provider!.parseResponse(data);
-    if (!isCurrent()) return null;
+    const data = await untilAborted(response.json(), signal);
+    if (signal.aborted) throw abortError();
+    const parsed = provider.parseResponse(data);
     this._content = parsed.content;
     this._setContent(this._content);
     return {
@@ -940,7 +1091,8 @@ export class AiCore extends EventTarget {
     };
   }
 
-  private async _processStream(body: ReadableStream<Uint8Array>, abortController: AbortController): Promise<TurnResult | null> {
+  private async _processStream(body: ReadableStream<Uint8Array>, sendCall: SendCall): Promise<TurnResult> {
+    const { signal, provider } = sendCall;
     const reader = body.getReader();
     const decoder = new TextDecoder();
     const parser = new SseParser();
@@ -951,8 +1103,9 @@ export class AiCore extends EventTarget {
     // `finishReason`). Accumulate last-non-undefined so a trailing usage-only
     // chunk (Gemini) does not clobber the reason seen on the earlier chunk.
     let lastFinishReason: AiFinishReason | undefined;
+    // Whether the provider marked the end of the stream (`done: true`).
+    let ended = false;
     const toolCallAcc = new Map<number, ToolCallAccumulator>();
-    const isCurrent = () => this._abortController === abortController;
 
     this._setStreaming(true);
 
@@ -965,6 +1118,44 @@ export class AiCore extends EventTarget {
       if (d.id !== undefined) entry.id = d.id;
       if (d.name !== undefined) entry.name = d.name;
       if (d.argumentsDelta !== undefined) entry.arguments += d.argumentsDelta;
+    };
+
+    // One SSE event of the stream.
+    const consume = (sseEvent: SseEvent): void => {
+      const result = provider.parseStreamChunk(sseEvent.event, sseEvent.data);
+      if (!result) return;
+
+      if (result.error) {
+        // The provider answered 200 and then reported a failure inside the
+        // stream (Anthropic's `event: error`, an `{ "error": … }` chunk).
+        // That is a failed request like an HTTP error status: thrown here,
+        // it ends the send() on `error` with the history rolled back,
+        // instead of resolving with the text that happened to arrive first.
+        const { type, message } = result.error;
+        throw streamError(`The provider reported an error in the stream: ${type ? `${type}: ` : ""}${message}`);
+      }
+
+      if (result.delta) {
+        this._content += result.delta;
+        // Also for an event found after the stream closed: the flush is
+        // replaced by the synchronous dispatch below, or by _doSend's catch
+        // when the stream turns out to have failed.
+        this._scheduleFlush();
+      }
+
+      if (result.usage) {
+        lastUsage = this._mergeUsage(lastUsage, result.usage);
+      }
+
+      if (result.toolCallDeltas) {
+        for (const d of result.toolCallDeltas) applyToolCallDelta(d);
+      }
+
+      if (result.finishReason !== undefined) {
+        lastFinishReason = result.finishReason;
+      }
+
+      if (result.done) ended = true;
     };
 
     try {
@@ -985,83 +1176,33 @@ export class AiCore extends EventTarget {
       //   in a later one). For those, the loop exits when the server
       //   closes the stream naturally and `reader.read()` resolves with
       //   `{ done: true }`.
-      let streamDone = false;
-      while (!streamDone) {
-        const { done, value } = await reader.read();
+      //
+      // - A stream that closes with neither of the two — no `done: true`,
+      //   no `finishReason` on any chunk — was cut off. That is decided
+      //   after the loop, once the trailing events have been read.
+      while (!ended) {
+        // Through untilAborted, so abort() ends the read at once even when
+        // the body does not follow the request's signal.
+        const { done, value } = await untilAborted(reader.read(), signal);
+        if (signal.aborted) throw abortError();
         if (done) break;
 
         const text = decoder.decode(value, { stream: true });
-        const events = parser.feed(text);
-
-        for (const sseEvent of events) {
-          const result = this._provider!.parseStreamChunk(sseEvent.event, sseEvent.data);
-          if (!result) continue;
-
-          if (result.delta && isCurrent()) {
-            this._content += result.delta;
-            this._scheduleFlush();
-          }
-
-          if (result.usage) {
-            lastUsage = this._mergeUsage(lastUsage, result.usage);
-          }
-
-          if (result.toolCallDeltas) {
-            for (const d of result.toolCallDeltas) applyToolCallDelta(d);
-          }
-
-          if (result.finishReason !== undefined) {
-            lastFinishReason = result.finishReason;
-          }
-
-          // Do NOT break the inner loop here: drain same-batch events
-          // (notably Gemini's usage-only event immediately following the
-          // finishReason-carrying content event when both parse out of
-          // one reader.read() buffer). The outer loop still exits on
-          // the next while-check.
-          if (result.done) streamDone = true;
-        }
+        // Do NOT stop at the event that sets `ended`: drain same-batch
+        // events (notably Gemini's usage-only event immediately following
+        // the finishReason-carrying content event when both parse out of
+        // one reader.read() buffer). The outer loop exits on the next
+        // while-check.
+        for (const sseEvent of parser.feed(text)) consume(sseEvent);
       }
       // Flush any incomplete multibyte sequence left in the TextDecoder, then
       // flush the SSE parser for any unterminated event.
       const remaining = decoder.decode();
       if (remaining) {
-        const remainingEvents = parser.feed(remaining);
-        for (const sseEvent of remainingEvents) {
-          const result = this._provider!.parseStreamChunk(sseEvent.event, sseEvent.data);
-          if (!result) continue;
-          if (result.delta && isCurrent()) {
-            this._content += result.delta;
-          }
-          if (result.usage) {
-            lastUsage = this._mergeUsage(lastUsage, result.usage);
-          }
-          if (result.toolCallDeltas) {
-            for (const d of result.toolCallDeltas) applyToolCallDelta(d);
-          }
-          if (result.finishReason !== undefined) {
-            lastFinishReason = result.finishReason;
-          }
-        }
+        for (const sseEvent of parser.feed(remaining)) consume(sseEvent);
       }
       const trailing = parser.flush();
-      if (trailing) {
-        const result = this._provider!.parseStreamChunk(trailing.event, trailing.data);
-        if (result) {
-          if (result.delta && isCurrent()) {
-            this._content += result.delta;
-          }
-          if (result.usage) {
-            lastUsage = this._mergeUsage(lastUsage, result.usage);
-          }
-          if (result.toolCallDeltas) {
-            for (const d of result.toolCallDeltas) applyToolCallDelta(d);
-          }
-          if (result.finishReason !== undefined) {
-            lastFinishReason = result.finishReason;
-          }
-        }
-      }
+      if (trailing) consume(trailing);
     } finally {
       // `reader.releaseLock()` alone would leave the response body stream
       // alive — an OpenAI-compatible proxy (Ollama / vLLM / LiteLLM) that
@@ -1077,7 +1218,16 @@ export class AiCore extends EventTarget {
       reader.cancel().catch(() => {});
     }
 
-    if (!isCurrent()) return null;
+    // A stream that closed with neither an end marker (`done`) nor a finish
+    // reason was cut off — by a proxy, a gateway timeout, a server that gave
+    // up — however cleanly the connection closed. What arrived is not the
+    // answer: the text may stop mid-sentence, and a tool call's arguments
+    // mid-JSON. Fail like a broken connection does, instead of storing it.
+    // Either sign alone is enough: OpenAI-compatible servers that never send
+    // `[DONE]` still send `finish_reason`, and Gemini has no end marker.
+    if (!ended && lastFinishReason === undefined) {
+      throw streamError("The response stream ended before the provider reported the end of the answer.");
+    }
 
     // Flush final content synchronously so bindings settle before the next turn
     // (or before send() resolves on the terminal turn).

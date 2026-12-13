@@ -15,7 +15,7 @@ export type { AiToolHandler } from "./toolRegistry.js";
 export type {
   IConfig, ITagNames, IRemoteConfig, AiPreSyncBehavior,
   IWritableConfig, IWritableTagNames, IWritableRemoteConfig, IAiProvider,
-  AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult,
+  AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult, AiStreamChunkError,
   AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError,
   AiAgentCoreValues, AiAgentValues,

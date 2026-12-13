@@ -33,7 +33,7 @@ export type { WithoutThrowInternalsOptions } from "./withoutThrowInternals.js";
 // meaning server-side either.
 export type {
   IAiProvider,
-  AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult,
+  AiMessage, AiUsage, AiRequestOptions, AiProviderRequest, AiStreamChunkResult, AiStreamChunkError,
   AiProviderOptions, AiProviderOptionsEntry,
   AiHttpError, AiSerializedError,
   AiAgentCoreValues,

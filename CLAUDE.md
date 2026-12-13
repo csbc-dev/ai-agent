@@ -156,6 +156,7 @@ src/
 │   ├── AzureOpenAiProvider.ts (extends OpenAI)
 │   ├── GoogleProvider.ts
 │   ├── contentHelpers.ts        Multimodal content normalization
+│   ├── streamError.ts           Shapes a provider's in-stream error payload into AiStreamChunkError
 │   └── validateRequestOptions.ts
 ├── streaming/
 │   └── SseParser.ts             Provider-agnostic Server-Sent Events parser
@@ -275,3 +276,25 @@ npm run test:integration # build → playwright (tests/, browser integration)
 - **A tool declaration requires `AiRequestOptions.tools`; the registry only fills in the function body.** A model that calls a tool present in the registry but not declared on the request is refused (see the "Capability boundary" comment in `toolRegistry.ts`).
 - **`AiMessage` is always deep-cloned via `cloneMessage` on read.** This prevents external mutation of history from corrupting internal state.
 - **A forced `toolChoice` (`{ name }`) goes out on the first request of a `send()` only**; the later rounds of the tool loop use `followUpOptions`, which omits it. Do not send it on every round: the model then has to call the same tool again each time, and the loop always ends in `maxToolRoundtrips exceeded`. `"none"` must stay on every request, or the model gets the tools back.
+
+### Send lifecycle: shapes that look redundant and are not
+
+These came out of a review of 0.6.0's send lifecycle (2026-12). Each one closes a hole that the simpler shape had.
+
+- **`abort()` takes the in-flight send's messages out of the history before it returns** (`_rollbackInFlight`). A new `send()` calls `abort()` and builds its request in the same synchronous stretch; with the rollback only in the aborted call's `catch`, the aborted prompt (or a tool call without a result) went out with the new request. The later rollback in the `catch` stays and finds nothing.
+- **Every await in `_doSend` / `_fetchTurn` / `_processStream` goes through `untilAborted`, followed by a `signal.aborted` check.** A tool handler takes no signal, and a `fetch` or a body can ignore one; awaited bare, they hold an aborted send (`loading` true, its messages in the history) until they return. The check after the await covers the hop between the promise settling and the continuation running.
+  - **Abort wins.** An aborted send adds nothing and sets no `error`, whatever the awaited call returned — also an HTTP error whose body was being read.
+  - A handler that returns after the abort still dispatches `ai-agent:tool-call-completed` (every `requested` gets one). Do not pass handlers a signal as part of a fix; that is a separate feature.
+- **Assigning `AiCore.messages` aborts the in-flight send, with no equality check.** The rollback finds this send's messages by object identity, so an assignment during a send — even of equal content — would leave the user message behind, and the answer would be appended to a history the caller replaced. A refused assignment (validation) aborts nothing.
+- **A send reads with the provider and `providerOptions` captured when it started** (`SendCall`). Do not read `this._provider` / `this._providerOptions` in `_fetchTurn` / `_processStream`: a change during the send made the answer be parsed by another provider's rules, and gave later tool rounds other extra fields.
+- **A stream is complete only if the provider reported its end: `done: true` on a chunk, or a `finishReason` on any chunk.** Neither means it was cut off, and the send fails with an `Error` named `AiStreamError`. A chunk with `AiStreamChunkResult.error` fails it the same way.
+  - Do not require the end marker: OpenAI-compatible servers omit `[DONE]`. Do not make `GoogleProvider` return `done: true` on `finishReason`: the usage chunk follows it.
+  - Keep `GoogleProvider._normalizeBlockReason`. A blocked prompt has no candidate and so no finish reason; without the mapping the refusal would be reported as a cut-off stream.
+  - No `AiFinishReason` value for a cut-off stream: it is a failure, with the history rolled back.
+- **`_doSend`'s catch calls `_flushContentNow()`**, so the last `ai-agent:content-changed` after an abort or failure carries what `content` holds.
+- **A tool result for which `JSON.stringify` returns `undefined`** (a function, a symbol, `toJSON()` returning `undefined`) is thrown inside the handler's `try` and becomes `{ error }`, like a `BigInt`. `undefined` / `null` results stay `"null"`.
+- **Local `el.error` is the newer of the element's own error and the Core's**, so it always equals the last `ai-agent:error`. `errorReportCount(core)` (a module-level counter in `AiCore.ts`, not exported from the barrels) orders the two; `Ai._showsOwnError` compares it with `_ownErrorAt`. Do not go back to "the element's error wins until `provider` is set again".
+  - The `trigger` setter and `autoTrigger.ts` both report a rejected `send()` through `Ai._reportSendRejection`. It skips only an error `el.error` already shows (the pending `provider` failure that `send()` re-throws); every other rejection is reported, also a second one and one that arrives while an HTTP error is showing.
+- **`trigger` counts the sends it started (`_triggeredSends`)** and falls back to `false` when the last one settles, not the first.
+- **The few-shot seed is settled per element by `_seedSettled`, not by "the history is empty".** An applied seed, any accepted `el.messages = …` (`[]` included, before or after connect) and an accepted local `send()` settle it; nothing resets it. Seeding is tried in the connect microtask, at `DOMContentLoaded` when the document was still loading, and in `send()` right before `_core.send()` — the last two because a parser that reaches the tag after the definition connects the element before its children exist.
+- **The `temperature` / `max-tokens` attributes are read by `numberAttribute`**: absent, empty or whitespace is `undefined`, anything else is `Number(value)`, so text that is not a number becomes `NaN` and `send()` rejects. Do not drop `NaN` in the getter (0.6.0 and earlier sent the request without the option). The property setters remove the attribute for `null` / `undefined`. Remote `send()` checks the two in the Shell with the Core's messages: otherwise a `NaN` would be refused by the wire validator with another error.
