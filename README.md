@@ -1445,14 +1445,14 @@ Client side continues to pass full `AiTool` entries (including `handler` for loc
 **Per-user authorization must use the per-Core registry, not the process-wide one.** The module-level `registerTool()` is a single `Map` keyed by tool name — a handler registered inside `createCores` with a user-specific closure will silently overwrite any earlier connection's handler of the same name, and subsequent `send()` calls from the older session will execute the newer user's handler. Use `core.registerTool()` for anything that depends on the authenticated principal:
 
 ```ts
-createCores: (user, ws) => {
+createCores: (user) => {
   const core = new ServerAiCore();
   // Bound to THIS connection's user — no cross-connection leakage.
   core.registerTool("delete_account", async (args) => {
-    if (!user.canDelete) throw new Error("forbidden");
-    return deleteAccount(user.id, args);
+    if (!user.permissions.includes("account:delete")) throw new Error("forbidden");
+    return deleteAccount(user.sub, args);
   });
-  // ...
+  return core;
 }
 ```
 
@@ -1487,34 +1487,38 @@ This is by design: `AiCore.wcBindable` is the remote contract of `<ai-agent>`, w
 
 #### Authenticated deployments (pair with `<auth0-gate>`)
 
-A public WebSocket endpoint that dispenses LLM tokens is a direct cost vector. Production deployments should gate the Core on an authenticated handshake. The recommended pattern is to combine `<auth0-gate>` in remote mode with `createAuthenticatedWSS` from `@wc-bindable/auth0/server`, and use its `createCores` hook to construct `ServerAiCore` only after token verification:
+A public WebSocket endpoint that dispenses LLM tokens is a direct cost vector. Production deployments should gate the Core on an authenticated handshake. The recommended pattern is to combine `<auth0-gate>` in remote mode with `createAuthenticatedWSS` from `@csbc-dev/auth0/server` (0.7.0 or later), and use its `createCores` hook to construct `ServerAiCore` only after token verification:
 
 ```ts
-import { createAuthenticatedWSS } from "@wc-bindable/auth0/server";
-import { RemoteShellProxy, WebSocketServerTransport } from "@wc-bindable/remote";
-import { withoutThrowInternals } from "@csbc-dev/ai-agent/server";
+import { createAuthenticatedWSS } from "@csbc-dev/auth0/server";
 
-createAuthenticatedWSS({
+await createAuthenticatedWSS({
+  port: 8080,
   auth0Domain: "example.auth0.com",
   auth0Audience: "https://api.example.com",
   allowedOrigins: ["https://app.example.com"],
-  createCores: (user, ws) => {
+  createCores: (user) => {
     const core = new ServerAiCore();  // user identity / quotas can be captured in closure
-    const transport = withoutThrowInternals(new WebSocketServerTransport(ws), {
-      onThrow: (error) => console.error("call failed:", error),
+    core.addEventListener("ai-agent:error", () => {
+      if (core.originalError) console.error(user.sub, core.originalError);
     });
-    const shell = new RemoteShellProxy(core, transport);
-    ws.on("close", () => { core.abort(); shell.dispose(); });
-    return { core };
+    return core;
   },
+  // The client is gone: stop paying for an answer nobody will read.
+  onConnectionClose: (core) => (core as ServerAiCore).abort(),
 });
 ```
 
-See [@wc-bindable/auth0 README-REMOTE.md](../auth0-gate/README-REMOTE.md#server-side) and [SPEC-REMOTE.md](../auth0-gate/SPEC-REMOTE.md) for the `createAuthenticatedWSS` handler options, handshake error codes, and the `auth:refresh` contract used when Auth0 access tokens expire mid-session.
+`createAuthenticatedWSS` builds the transport and the `RemoteShellProxy` around the Core itself, and disposes them when the connection ends. That has two consequences here:
+
+- [`withoutThrowInternals`](#keeping-server-stack-traces-out-of-throw-replies-withoutthrowinternals) has no place to go. Stack traces stay on the server all the same, as long as you do not set `includeStack` / `includeCause` in `proxyOptions`.
+- It accepts messages of up to 256 KiB. A `send()` with images can be larger, and the server then closes the connection (`1009`). Raise `maxPayload` for that, up to 1 MiB: the transport underneath drops anything beyond.
+
+See [README-REMOTE.md of `@csbc-dev/auth0`](https://github.com/csbc-dev/auth0/blob/main/README-REMOTE.md#server-side) and its [SPEC-REMOTE.md](https://github.com/csbc-dev/auth0/blob/main/SPEC-REMOTE.md) for the handler options, close codes, and the `auth:refresh` contract used when Auth0 access tokens expire mid-session.
 
 #### Cleanup checklist
 
-- `ws.on("close", ...)` → `core.abort()` then `shell.dispose()`. Without `abort()`, an in-flight `fetch` keeps running until the provider responds and racks up token cost for a client who is already gone.
+- `ws.on("close", ...)` → `core.abort()` then `shell.dispose()`; with `createAuthenticatedWSS`, `onConnectionClose` → `core.abort()`. Without `abort()`, an in-flight `fetch` keeps running until the provider responds and racks up token cost for a client who is already gone.
 - Do not reuse a `RemoteShellProxy` or `AiCore` across reconnects — the client's fresh WebSocket triggers a new `connection` event, and a new Core/proxy pair is cheap.
 - If you front the WebSocket with a reverse proxy (nginx, CloudFront, ALB), raise the idle timeout above your longest expected streaming response — provider completions can run for minutes under high `max_tokens`.
 
